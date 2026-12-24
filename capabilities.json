@@ -14,7 +14,7 @@
             "displayName": "凡例",
             "name": "series",
             "kind": "Grouping",
-            "description": "系列ごとに分ける。入れると値は 1 つに絞られる"
+            "description": "系列ごとに分ける。積み上げで「値」が 2 つ以上のときは、メジャーごとの棒の中を凡例の値で積み上げる"
         },
         {
             "displayName": "比較値",

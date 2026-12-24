@@ -33,6 +33,7 @@ import { savedCumulativeReset, lineTooltipItems, ribbonTooltipItems, ViewModel, 
 import { showTooltipAt } from "./shared/tooltip";
 import { GuardedRenderer } from "./shared/renderGuard";
 import { selectionLookup } from "./shared/selectionLookup";
+import { isMeasureOnly, nextMeasureSelection } from "./measureSelection";
 import { contextMenuIdOf } from "./shared/contextMenu";
 import { transformWithLayers, nextVisibleLayers, labelRoomChanges, barTooltipItems, COMPARE_LIMIT_TITLE, COMPARE_LINE_ONLY_TITLE } from "./compareLayers";
 import { receivedCounts, ROW_LIMIT, SERIES_LIMIT } from "./matrixDataView";
@@ -61,6 +62,10 @@ export class Visual implements IVisual {
     private formattingSettingsService: FormattingSettingsService;
     /** このビジュアルで選ばれている棒。選択を変えたら描き直す */
     private selectedIds: ISelectionId[] = [];
+    /** selectedIds のうち、選択マネージャーが持つもの（ほかのビジュアルに伝わる選択） */
+    private hostIds: ISelectionId[] = [];
+    /** selectedIds のうち、メジャーだけの選択（値の凡例など）。Power BI には渡さず、このビジュアルの描き分けにだけ使う（measureSelection.ts） */
+    private measureIds: ISelectionId[] = [];
     /** 最後の update の内容で描き直す（選択が変わったときに使う） */
     private renderLatest: (() => void) | null = null;
     /** 最後の update（閲覧者が累計を切り替えたときに、同じ内容で作り直す） */
@@ -104,9 +109,53 @@ export class Visual implements IVisual {
 
         // ブックマークの適用などで、選択が外から変わったとき
         this.selectionManager.registerOnSelectCallback((ids: ISelectionId[]) => {
-            this.selectedIds = ids;
+            this.setSelection(ids, []);
             this.renderLatest?.();
         });
+    }
+
+    /** 選択を入れ替える。選択マネージャーの配列は Ctrl で足すと書き足されるので、写しで持つ */
+    private setSelection(hostIds: readonly ISelectionId[], measureIds: readonly ISelectionId[]): void {
+        this.hostIds = [...hostIds];
+        this.measureIds = [...measureIds];
+        this.selectedIds = [...this.hostIds, ...this.measureIds];
+    }
+
+    /** メジャーだけの ID を選ぶ。Power BI には渡さない。Ctrl でなければ、ほかの選択（とほかのビジュアルでの選択）は解く */
+    private selectMeasures(ids: readonly ISelectionId[], multiSelect: boolean, viewModel: ViewModel): void {
+        const next = nextMeasureSelection(this.measureIds, ids, multiSelect, this.hostIds.length > 0 || viewModel.hasHighlights);
+        const releasing = multiSelect ? null : this.releaseReportSelection(viewModel);
+        if (!releasing) {
+            this.setSelection(this.hostIds, next);
+            this.renderLatest?.();
+            return;
+        }
+        releasing.then(() => {
+            this.setSelection([], next);
+            this.renderLatest?.();
+        });
+    }
+
+    /**
+     * レポートの選択（このビジュアルかほかのビジュアルでの選択）を解く。解くものが無ければ null。
+     * ほかのビジュアルでの選択は、このビジュアルに選択が無いと clear では解けない（2026-12-24、Desktop 2.161.732.0）ので、
+     * 棒を 1 つ選んで選択をこのビジュアルに移してから解く
+     */
+    private releaseReportSelection(viewModel: ViewModel): Promise<unknown> | null {
+        const clear = () => Promise.resolve(this.selectionManager.clear());
+        if (this.hostIds.length > 0) return clear();
+        if (!viewModel.hasHighlights) return null;
+        const point = viewModel.dataPoints.find((d) => !isMeasureOnly(d.selectionId));
+        return point ? Promise.resolve(this.selectionManager.select(point.selectionId, false)).then(clear) : null;
+    }
+
+    /** 描く系列・線・棒に無くなった、メジャーだけの選択を外す（値の欄からメジャーを外したときに、全部の棒が薄いまま残らないように） */
+    private remainingMeasureIds(viewModel: ViewModel): ISelectionId[] {
+        if (this.measureIds.length === 0) return [];
+        const drawn = selectionLookup(
+            [...viewModel.series, ...viewModel.lines, ...viewModel.dataPoints].flatMap((item) => (item.selectionId ? [item.selectionId] : []))
+        );
+        return this.measureIds.filter((id) => drawn(id));
     }
 
     public update(options: VisualUpdateOptions): void {
@@ -192,7 +241,7 @@ export class Visual implements IVisual {
         this.formattingSettings.categoryLine.visible = hasRole(options.dataViews?.[0], "categoryLine");
         // 比較レイヤーが変わったら（枚数が減る・比較を外す）、凡例で選んだレイヤーは外す（組むときも、外の番号のある選択は選択なしとして組んだ）
         this.visibleLayers = pickedLayersOf(viewModel.compareLayers.length, this.visibleLayers);
-        this.selectedIds = this.selectionManager.getSelectionIds() as ISelectionId[];
+        this.setSelection(this.selectionManager.getSelectionIds() as ISelectionId[], this.remainingMeasureIds(viewModel));
 
         const render = () =>
             this.renderer.paint(
@@ -213,30 +262,45 @@ export class Visual implements IVisual {
                     // 操作できない場所（ダッシュボードのタイルなど）では、選択・右クリックのメニューを送らない
                     onSelect: (id, multiSelect) => {
                         if (!this.allowInteractions) return;
+                        if (isMeasureOnly(id)) {
+                            this.selectMeasures([id], multiSelect, viewModel);
+                            return;
+                        }
                         this.selectionManager.select(id, multiSelect).then((ids) => {
-                            this.selectedIds = ids as ISelectionId[];
+                            this.setSelection(ids as ISelectionId[], multiSelect ? this.measureIds : []);
                             // 選択が返るまでに次の update が来ていれば、そのときの最新の内容で描く（失敗していれば描かない）
                             this.renderLatest?.();
                         });
                     },
                     onSelectMany: (ids, multiSelect) => {
                         if (!this.allowInteractions || ids.length === 0) return;
+                        // カテゴリの無いグラフのラベルなど
+                        if (ids.some(isMeasureOnly)) {
+                            this.selectMeasures(ids, multiSelect, viewModel);
+                            return;
+                        }
                         // 同じランクをもう一度押したら外す（旧パレート図と同じ）
                         const current = this.selectedIds;
                         // 選んだ ID は行の数だけあることがある。1 つずつ比べず、選んだ ID を引いて比べる
                         const inCurrent = selectionLookup(current);
                         const same = !multiSelect && current.length === ids.length && ids.every((id) => inCurrent(id));
-                        const action = same ? this.selectionManager.clear().then(() => []) : this.selectionManager.select(ids, multiSelect);
+                        // 渡した配列は選択マネージャーがそのまま持ち、Ctrl で足すと書き足す。棒の ID の配列が変わらないよう、写しを渡す
+                        const action = same ? this.selectionManager.clear().then(() => []) : this.selectionManager.select([...ids], multiSelect);
                         action.then((selected) => {
-                            this.selectedIds = selected as ISelectionId[];
+                            this.setSelection(selected as ISelectionId[], multiSelect ? this.measureIds : []);
                             // 選択が返るまでに次の update が来ていれば、そのときの最新の内容で描く（失敗していれば描かない）
                             this.renderLatest?.();
                         });
                     },
                     onClearSelection: () => {
                         if (!this.allowInteractions || this.selectedIds.length === 0) return;
+                        if (this.hostIds.length === 0) {
+                            this.setSelection([], []);
+                            this.renderLatest?.();
+                            return;
+                        }
                         this.selectionManager.clear().then(() => {
-                            this.selectedIds = [];
+                            this.setSelection([], []);
                             // 選択が返るまでに次の update が来ていれば、そのときの最新の内容で描く（失敗していれば描かない）
                             this.renderLatest?.();
                         });
