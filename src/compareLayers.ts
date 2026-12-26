@@ -111,7 +111,9 @@ export function transformWithLayers(
         seriesOrder: frontBasis.seriesOrder,
     };
     // 奥のレイヤーの行を読んで範囲を集め、すべてのレイヤーの範囲の軸でどのレイヤーも続きを組む（行は読み直さない）
-    const backReads = backViews.map((v) => readTransform(v, host, settings, runtime, { ...order, ...pillarBasis }));
+    // 凡例の項目の色の順は、手前のレイヤーだけで覚える
+    const backRuntime: CalculationRuntime = { ...runtime, colorOrder: undefined };
+    const backReads = backViews.map((v) => readTransform(v, host, settings, backRuntime, { ...order, ...pillarBasis }));
     const extent = unionOf([frontBasis.extent, ...backReads.map((read) => read.basis.extent)]);
     const titleNames = pillars ? pillars.measures.map((m) => m.displayName ?? "") : layers.map((l) => l.name);
     const pendingFront = frontRead.resume({ extent, ...(grouped ? { valueTitleNames: titleNames } : {}) });

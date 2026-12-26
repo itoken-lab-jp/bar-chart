@@ -30,6 +30,7 @@ import {
 /** 保存の応答（update）を待つ上限 (ms)。過ぎたら、保存に失敗したものとして読み戻しを受け付ける */
 const PENDING_TIMEOUT_MS = 5000;
 import { savedCumulativeReset, lineTooltipItems, ribbonTooltipItems, ViewModel, DataPoint, TRUNCATED_TITLE, TRUNCATED_NOTICE, SERIES_TRUNCATED_TITLE, SERIES_TRUNCATED_NOTICE, LINE_RATIO_WARNING_TITLE, VALUE_LINE_WARNING_TITLE } from "./viewModel";
+import { ColorOrder } from "./shared/colorOrder";
 import { showTooltipAt } from "./shared/tooltip";
 import { GuardedRenderer } from "./shared/renderGuard";
 import { selectionLookup } from "./shared/selectionLookup";
@@ -95,6 +96,8 @@ export class Visual implements IVisual {
      * （通常の選択とは別に持ち、ほかのビジュアルを絞り込まない）。保存はしない
      */
     private visibleLayers: number[] = [];
+    /** 凡例の項目の色を、ほかのビジュアルやスライサーで絞り込まれても変えないための記録 */
+    private colorOrder = new ColorOrder();
 
     constructor(options: VisualConstructorOptions) {
         this.host = options.host;
@@ -119,6 +122,21 @@ export class Visual implements IVisual {
         this.hostIds = [...hostIds];
         this.measureIds = [...measureIds];
         this.selectedIds = [...this.hostIds, ...this.measureIds];
+    }
+
+    /** 選択を解除する（背景のクリック、Ctrl+Shift+C） */
+    private clearSelection(): void {
+        if (!this.allowInteractions || this.selectedIds.length === 0) return;
+        if (this.hostIds.length === 0) {
+            this.setSelection([], []);
+            this.renderLatest?.();
+            return;
+        }
+        this.selectionManager.clear().then(() => {
+            this.setSelection([], []);
+            // 選択が返るまでに次の update が来ていれば、そのときの最新の内容で描く（失敗していれば描かない）
+            this.renderLatest?.();
+        });
     }
 
     /** メジャーだけの ID を選ぶ。Power BI には渡さない。Ctrl でなければ、ほかの選択（とほかのビジュアルでの選択）は解く */
@@ -199,6 +217,7 @@ export class Visual implements IVisual {
             cumulativeReset: current.cumulativeReset,
             valueAxisLength: axisLength ?? initialValueAxisLength(options.viewport, this.formattingSettings),
             visibleLayers: this.visibleLayers,
+            colorOrder: this.colorOrder,
         });
         // 警告は描き直すたびに消えるので、そのたびに出し直す。アイコンは 1 つしか出せないので、2 つあれば本文を並べる
         displayWarnings(this.host, [
@@ -292,19 +311,25 @@ export class Visual implements IVisual {
                             this.renderLatest?.();
                         });
                     },
-                    onClearSelection: () => {
-                        if (!this.allowInteractions || this.selectedIds.length === 0) return;
-                        if (this.hostIds.length === 0) {
-                            this.setSelection([], []);
-                            this.renderLatest?.();
+                    onSelectRange: (ids, mode) => {
+                        if (!this.allowInteractions) return;
+                        const multiSelect = mode !== "replace";
+                        // カテゴリに掛からないドラッグは、背景のクリックと同じ
+                        if (ids.length === 0) {
+                            if (!multiSelect) this.clearSelection();
                             return;
                         }
-                        this.selectionManager.clear().then(() => {
-                            this.setSelection([], []);
+                        // Ctrl で足すときと同じ渡し方だと、選んである ID は外れる。Shift（追加）では、まだ選んでいない ID だけを渡す
+                        const inCurrent = selectionLookup(this.hostIds);
+                        const targets = mode === "add" ? ids.filter((id) => !inCurrent(id)) : [...ids];
+                        if (targets.length === 0) return;
+                        this.selectionManager.select(targets, multiSelect).then((selected) => {
+                            this.setSelection(selected as ISelectionId[], multiSelect ? this.measureIds : []);
                             // 選択が返るまでに次の update が来ていれば、そのときの最新の内容で描く（失敗していれば描かない）
                             this.renderLatest?.();
                         });
                     },
+                    onClearSelection: () => this.clearSelection(),
                     onContextMenu: (ids, x, y) => {
                         if (!this.allowInteractions) return;
                         // 1 行の棒はその行、まとめた棒（その他）と背景はビジュアルのメニュー

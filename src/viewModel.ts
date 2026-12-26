@@ -1,6 +1,7 @@
 "use strict";
 
 import { ReferenceLineStyle, referenceLineStyleOf, referenceLabelOf } from "./shared/referenceLine";
+import { ColorOrder } from "./shared/colorOrder";
 import powerbi from "powerbi-visuals-api";
 import { scaleLinear } from "d3-scale";
 import { valueFormatter } from "powerbi-visuals-utils-formattingutils";
@@ -1750,6 +1751,8 @@ export interface CalculationRuntime {
     valueAxisLength?: number;
     /** 凡例で選んだ比較レイヤー（App の visibleLayers）。値の軸の余白は、データ ラベルを描くレイヤーのラベルで取る */
     visibleLayers?: number[];
+    /** 更新をまたいで凡例の項目の色を保つための記録。無ければ、いまある項目だけでテーマの色を割り当てる */
+    colorOrder?: ColorOrder;
 }
 
 /**
@@ -3107,6 +3110,12 @@ function* buildSteps(
     const ownSeriesColors: string[] = [];
     /** 「棒の色」で塗る系列（書式ペインのカラーが効かない） */
     const fieldColoredSeries: boolean[] = [];
+    // ほかのビジュアルやスライサーで凡例の項目が絞り込まれても、残った項目と、そのあとに取る折れ線の色を変えない。
+    // いま無い項目の分も先に取るので、下の getColor は絞り込む前と同じ色を返す
+    if (legendSource && (seriesMode || splitLinesByLegend)) {
+        const legendKeys = seriesMode ? slots.filter((slot) => !slot.whole).map((slot) => slot.key) : lineDefs.map((def) => seriesKeyOf(def.series!.group));
+        runtime.colorOrder?.assign(host.colorPalette, legendSource.queryName, legendKeys);
+    }
     const series: SeriesInfo[] = slots.map((slot) => {
         if (!seriesMode) return { name: slot.name, color: columnsSettings.fill, selectionId: null };
         // テーマの色は、個別の指定がある系列でも必ず取る。Desktop の colorPalette は呼んだ順に色を割り当てるので、

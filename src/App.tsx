@@ -9,6 +9,7 @@ import { ViewModel, DataPoint, CategoryGroup, LineSeriesInfo, LegendItemInfo, Da
 import { VisualFormattingSettingsModel, STEP_WIDTHS, LEVEL_ROW_PADDINGS, LINE_BLANKS } from "./settings";
 import { placeLabel, placeBarLabel, measureTextWidth, digitEdgesOf, LABEL_PADDING, FontSpec } from "./unitUtils";
 import { DataLabelLine, labelLinesOf, totalLabelRiseOf, totalLabelSpotsOf, TOTAL_LABEL_ASCENT, TOTAL_LABEL_GAP } from "./labelLines";
+import { RangeDrag, type RangeMode } from "./rangeDrag";
 import { continuousBand, continuousTicks, positionOf } from "./continuousAxis";
 import { clusterLayout, spanOf, levelRunsOf, layerLayout, layerOpacity, categoryGridBreaks, gridLevelOf, pickedLayersOf, shownLayersOf, labelLayersOf } from "./layout";
 import { layoutLegend, LegendLayout, LegendItemBox, LAYER_GLYPH_THICKNESS, LAYER_GLYPH_LENGTH } from "./legend";
@@ -32,7 +33,7 @@ import { gridCutout, useGridMaskId } from "./shared/gridCutout";
 import { gridLineStroke, lineStrokeOf } from "./shared/gridlines";
 
 export { gridLineStroke, lineStrokeOf };
-import { DARK_TEXT, autoLabelColor, blend, sameColor } from "./shared/color";
+import { DARK_TEXT, autoLabelColor, blend, contrastingText, sameColor } from "./shared/color";
 import { HighContrastColors } from "./shared/highContrast";
 import { selectKeyProps, selectKeyDown } from "./shared/keyboard";
 import { LegendArrowButton } from "./shared/LegendArrowButton";
@@ -265,6 +266,8 @@ export interface AppProps {
     onClearSelection?: () => void;
     /** パレートのランクの帯を押した。そのランクの棒をまとめて選ぶ */
     onSelectMany?: (ids: ISelectionId[], multiSelect: boolean) => void;
+    /** プロットの上をドラッグした。範囲のカテゴリの棒と折れ線の点をまとめて選ぶ（カテゴリに掛からなければ ids は空） */
+    onSelectRange?: (ids: ISelectionId[], mode: RangeMode) => void;
     /** 棒にマウスが入った。座標はクライアント座標（ルート基準への変換は visual.ts） */
     onTooltipShow?: (d: DataPoint, clientX: number, clientY: number) => void;
     /** 棒の上でマウスが動いた */
@@ -407,6 +410,7 @@ export const App: React.FC<AppProps> = (props) => {
         selectedIds = NO_SELECTION,
         onClearSelection,
         onSelectMany,
+        onSelectRange,
         onTooltipShow,
         onTooltipMove,
         onTooltipHide,
@@ -440,6 +444,8 @@ export const App: React.FC<AppProps> = (props) => {
 
     // はみ出したときの最初の位置。縦棒は横に、横棒は縦にスクロールする。末尾なら、カテゴリの数・両端が変わったら当て直す
     const horizontalBars = viewModel.orientation === "horizontal";
+    /** プロットを描画する SVG（ドラッグの期間選択を受ける） */
+    const plotSvgRef = React.useRef<SVGSVGElement>(null);
     const scrollGroups = viewModel.categoryGroups;
     const scrollStart = useScrollStart<HTMLDivElement>({
         axis: horizontalBars ? "y" : "x",
@@ -731,6 +737,30 @@ export const App: React.FC<AppProps> = (props) => {
      * キーボードで選べる部品の属性。操作できない場所（ダッシュボードのタイルなど）では Tab で止めず、名前だけ付ける
      */
     const keysOf = (options: Parameters<typeof selectKeyProps>[0]) => (interactive ? selectKeyProps(options) : { "aria-label": options.label });
+
+    /**
+     * ドラッグの期間選択。プロットの SVG の最後に置く（帯が棒の上に重なる）。カテゴリの無いグラフと、操作できない場所では置かない。
+     * centerOf・step はカテゴリの軸の位置（プロットの端から）、plot はプロットの始まりと長さ、cross は値の軸の向きの範囲（どれも SVG の座標）
+     */
+    const renderRangeDrag = (centerOf: (i: number) => number, step: number, plot: { start: number; length: number }, cross: readonly [number, number]) => {
+        if (!interactive || !onSelectRange || viewModel.noCategory) return null;
+        const hc = viewModel.highContrast;
+        return (
+            <RangeDrag
+                svgRef={plotSvgRef}
+                axis={horizontalBars ? "y" : "x"}
+                slots={viewModel.categoryGroups.map((_, i) => ({ lo: plot.start + centerOf(i) - step / 2, hi: plot.start + centerOf(i) + step / 2 }))}
+                along={[plot.start, plot.start + plot.length]}
+                cross={cross}
+                color={hc ? hc.foreground : contrastingText(viewModel.background ?? "#FFFFFF")}
+                highContrast={Boolean(hc)}
+                stamp={viewModel}
+                onStart={() => onTooltipHide?.()}
+                onClear={() => onClearSelection?.()}
+                onRange={(range, mode) => onSelectRange(range ? categorySelectionIds(viewModel, range.start, range.end) : [], mode)}
+            />
+        );
+    };
 
     /**
      * 透かして描いた棒の見た目の色（背景と混ざった色）。棒の中のラベルの自動の文字色を、見えている色で決める
@@ -2755,6 +2785,7 @@ export const App: React.FC<AppProps> = (props) => {
                     }}
                 >
                     <svg
+                        ref={plotSvgRef}
                         width={plotWidth}
                         height={height - SCROLLBAR_HEIGHT}
                         className="unit-bar-plot-svg"
@@ -2768,6 +2799,7 @@ export const App: React.FC<AppProps> = (props) => {
                         aria-label="単位つき棒グラフ（プロット）"
                     >
                         {renderPlot(0)}
+                        {renderRangeDrag(centerOf, step, { start: 0, length: plotWidth }, [marginTop, marginTop + plotHeight])}
                     </svg>
                 </div>
 
@@ -2836,6 +2868,7 @@ export const App: React.FC<AppProps> = (props) => {
         ) : (
             /* 非スクロール時: 単一SVGで全てを描画 */
             <svg
+                ref={plotSvgRef}
                 width={width}
                 height={height}
                 className="unit-bar-svg"
@@ -2877,6 +2910,7 @@ export const App: React.FC<AppProps> = (props) => {
                         })}
                     </text>
                 )}
+                {renderRangeDrag(centerOf, step, { start: marginLeft, length: plotWidth }, [marginTop, marginTop + plotHeight])}
             </svg>
         );
     };
@@ -3895,6 +3929,7 @@ export const App: React.FC<AppProps> = (props) => {
                         }}
                     >
                         <svg
+                            ref={plotSvgRef}
                             width={labelAreaWidth + plotWidth + plotRight}
                             height={plotHeight}
                             className="unit-bar-plot-svg"
@@ -3903,6 +3938,7 @@ export const App: React.FC<AppProps> = (props) => {
                             aria-label="単位つき棒グラフ（プロット）"
                         >
                             {renderHPlot(labelAreaWidth, 0, labelAreaWidth - SIDE_NAME_PLOT_GAP)}
+                            {renderRangeDrag(centerOf, step, { start: 0, length: plotHeight }, [labelAreaWidth, labelAreaWidth + plotWidth])}
                         </svg>
                     </div>
                     <svg
@@ -3919,9 +3955,10 @@ export const App: React.FC<AppProps> = (props) => {
             );
         }
         return (
-            <svg width={width} height={height} className="unit-bar-svg" role="group" aria-label="単位つき棒グラフ">
+            <svg ref={plotSvgRef} width={width} height={height} className="unit-bar-svg" role="group" aria-label="単位つき棒グラフ">
                 {renderHPlot(marginLeft, marginTop, marginLeft - SIDE_NAME_PLOT_GAP)}
                 {renderHAxes()}
+                {renderRangeDrag(centerOf, step, { start: marginTop, length: plotHeight }, [marginLeft, marginLeft + plotWidth])}
             </svg>
         );
     };
