@@ -173,6 +173,11 @@ visual.json の `visual.query.queryState.<キー>.projections` に、フィー�
 | 書式ペイン | キー | 型 | 既定 | 選べる値 | 説明 |
 |---|---|---|---|---|---|
 | 表示 | `legend.show` | 真偽 | `true` |  |  |
+| オプション ＞ 形式 | `legend.form` | 選択 | `standard` | `standard`（標準）、`totals`（表（合計））、`items`（表（項目ごと）） | 表（合計）：グラフの右に系列ごとの合計と構成比。表（項目ごと）：棒の位置にそろえて項目ごとの値（縦棒は下、横棒は右）。連続の日付の軸では月などの期間ごと。表が入らない大きさでは標準 |
+| オプション ＞ 合計 | `legend.showTotal` | 真偽 | `true` |  | 凡例をまとめた値の行（横棒の項目ごとの表では列）。率・平均では「全体」と表示する |
+| オプション ＞ 階層の合計 | `legend.levelTotals` | 選択 | `nearest` | データで決まる（書式ペインの一覧の値） | X 軸の階層ごとの合計（縦棒は表の下、横棒は表の右）。率・平均では、足さずに Power BI が計算した値を表示する |
+| オプション ＞ 比較の並べ方 | `legend.compareLayout` | 選択 | `series` | `series`（凡例ごと）、`layer`（比較ごと） | 凡例ごと：製品 A の実績・予定、製品 B の実績・予定の順。比較ごと：実績の製品 A・製品 B、予定の製品 A・製品 B の順 |
+| オプション ＞ 構成比 | `legend.showShare` | 真偽 | `true` |  | 率・平均のように足しても全体にならない値と、負の値があるときは、オンでも表示しない |
 | オプション ＞ 位置 | `legend.position` | 選択 | `Top` | `Top`（上詰め (左)）、`TopCenter`（上詰め (中央)）、`TopRight`（上詰め (右)）、`Bottom`（下詰め (左)）、`BottomCenter`（下詰め (中央)）、`BottomRight`（下詰め (右)）、`Left`（左上）、`LeftCenter`（左中央）、`LeftBottom`（左下）、`Right`（右上）、`RightCenter`（右中央）、`RightBottom`（右下） |  |
 | オプション ＞ 行数 | `legend.rows` | 選択 | `one` | `one`（1 行）、`two`（2 行） | 上・下に置いた凡例を並べる行の数。入りきらない項目は、この行数ずつページに分けて矢印で送る |
 | オプション ＞ 棒の項目 | `legend.showBars` | 真偽 | `true` |  | 凡例に棒（系列）の項目を出す。切ると折れ線の項目だけ |

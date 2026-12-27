@@ -15,6 +15,7 @@
  */
 import powerbi from "powerbi-visuals-api";
 import { ROW_LIMIT, SERIES_LIMIT } from "./shared/warnings";
+import { numberOf } from "./shared/dataValue";
 
 import DataView = powerbi.DataView;
 import DataViewCategorical = powerbi.DataViewCategorical;
@@ -45,7 +46,55 @@ interface MatrixLevels {
 }
 /** 凡例があるときの、「値」のメジャーの凡例をまとめた全体の値（列の小計）。メジャーの queryName ごと */
 const WHOLE_MEASURES = Symbol("wholeMeasures");
-type MatrixCategorical = DataViewCategorical & { [MATRIX_LEVELS]?: MatrixLevels; [WHOLE_MEASURES]?: Map<string, PrimitiveValue[]> };
+/** 凡例もカテゴリもまとめた全体の値（行の総計と列の小計が交わるセル）。メジャーの queryName ごと */
+const GRAND_WHOLES = Symbol("grandWholes");
+/** 列（凡例の値 × メジャー）の、カテゴリをまとめた全体の値 */
+const COLUMN_WHOLE = Symbol("columnWhole");
+/** 列（凡例の値 × メジャー）の、上の階層の値ごとの小計。行の総計と一緒に、展開した階層の段ごとに届く */
+const LEVEL_WHOLE = Symbol("levelWhole");
+/** 凡例をまとめた、上の階層の値ごとの小計（行の小計と列の小計が交わるセル）。メジャーの queryName ごと */
+const GRAND_LEVEL_WHOLES = Symbol("grandLevelWholes");
+/** 行 row の、上から depth 段目（0 から）の階層の値でまとめた小計。届いていなければ undefined */
+export type LevelWhole = (row: number, depth: number) => number | null | undefined;
+type MatrixCategorical = DataViewCategorical & {
+    [GRAND_LEVEL_WHOLES]?: Map<string, LevelWhole>;
+    [MATRIX_LEVELS]?: MatrixLevels;
+    [WHOLE_MEASURES]?: Map<string, PrimitiveValue[]>;
+    [GRAND_WHOLES]?: Map<string, number | null>;
+};
+
+/** カテゴリをまとめた全体の値。率・平均・重複を除いた件数は、カテゴリごとの値を足しても全体の値にならない */
+export interface ColumnWhole {
+    /** Power BI が全体で計算した値（行の総計） */
+    value: number | null;
+    /** カテゴリごとの値を足すと全体の値になるか */
+    additive: boolean;
+    /** カテゴリごとの値に負の値があるか */
+    negative: boolean;
+}
+
+/** a と b が、足した値の大きさ（size）に対する計算の誤差の範囲で同じか */
+export const sameAmount = (a: number, b: number, size: number): boolean => Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b), size) * 1e-6;
+
+/** 列の全体の値。行の総計が届いていなければ undefined（列を写しても残る） */
+export function columnWholeOf(column: DataViewValueColumn | undefined): ColumnWhole | undefined {
+    return (column as (DataViewValueColumn & { [COLUMN_WHOLE]?: ColumnWhole }) | undefined)?.[COLUMN_WHOLE];
+}
+
+/** 列の、上の階層の値ごとの小計（列を写しても残る） */
+export function levelWholeOf(column: DataViewValueColumn | undefined): LevelWhole | undefined {
+    return (column as (DataViewValueColumn & { [LEVEL_WHOLE]?: LevelWhole }) | undefined)?.[LEVEL_WHOLE];
+}
+
+/** メジャー key の、凡例をまとめた、上の階層の値ごとの小計 */
+export function grandLevelWholeOf(categorical: DataViewCategorical | undefined, key: string): LevelWhole | undefined {
+    return (categorical as MatrixCategorical | undefined)?.[GRAND_LEVEL_WHOLES]?.get(key);
+}
+
+/** メジャー key の、凡例もカテゴリもまとめた全体の値。届いていなければ undefined */
+export function grandWholeOf(categorical: DataViewCategorical | undefined, key: string): number | null | undefined {
+    return (categorical as MatrixCategorical | undefined)?.[GRAND_WHOLES]?.get(key);
+}
 
 /**
  * 凡例があるときの、メジャー key の凡例をまとめた全体の値（行ごと。列の小計）。matrix で届かなかったら undefined。
@@ -156,13 +205,35 @@ export function categoricalOf(dataView: DataView | undefined): DataView | undefi
         return { ...dataView, categorical: { categories: [], values: empty } };
     }
 
+    // 全体の値の行（行の総計。書式で頼んだときだけ届く）。カテゴリが無ければ、届いた 1 行が全体の値
+    const totalNode = rowLevels.length ? matrix.rows?.root?.children?.find((node) => node.isSubtotal && node.values) : paths[0][0];
+    const columnWholeAt = (leafIndex: number, values: PrimitiveValue[]): ColumnWhole | undefined => {
+        const cell = totalNode?.values?.[leafIndex];
+        if (!cell) return undefined;
+        const value = numberOf(cell.value as PrimitiveValue);
+        const numbers = values.map(numberOf).filter((v): v is number => v !== null);
+        const sum = numbers.reduce((a, b) => a + b, 0);
+        const size = numbers.reduce((a, b) => a + Math.abs(b), 0);
+        return { value, additive: sameAmount(sum, value ?? 0, size), negative: numbers.some((v) => v < 0) };
+    };
+    const levelWholeAt = (leafIndex: number): LevelWhole => (row, depth) => {
+        const path = paths[row];
+        // いちばん下の段は棒そのもの
+        if (!path || depth >= path.length - 1) return undefined;
+        const cell = path[depth].children?.find((node) => node.isSubtotal && node.values)?.values?.[leafIndex];
+        return cell ? numberOf(cell.value as PrimitiveValue) : undefined;
+    };
     const valuesAt = (leafIndex: number) => paths.map((path) => path[path.length - 1].values?.[leafIndex]);
     const columnOf = (leafIndex: number, source: DataViewMetadataColumn): DataViewValueColumn => {
         const cells = valuesAt(leafIndex);
         const hasHighlights = cells.some((cell) => cell?.highlight !== undefined);
+        const values = cells.map((cell) => (cell?.value ?? null) as PrimitiveValue);
+        const whole = columnWholeAt(leafIndex, values);
         return {
             source,
-            values: cells.map((cell) => (cell?.value ?? null) as PrimitiveValue),
+            values,
+            ...(whole ? { [COLUMN_WHOLE]: whole } : {}),
+            ...(rowLevels.length > 1 ? { [LEVEL_WHOLE]: levelWholeAt(leafIndex) } : {}),
             ...(hasHighlights ? { highlights: cells.map((cell) => (cell?.highlight ?? null) as PrimitiveValue) } : {}),
         };
     };
@@ -241,9 +312,17 @@ export function categoricalOf(dataView: DataView | undefined): DataView | undefi
     });
 
     const wholeMeasures = new Map<string, PrimitiveValue[]>();
+    const grandWholes = new Map<string, number | null>();
+    const grandLevelWholes = new Map<string, LevelWhole>();
     if (hasSeries) {
         for (const { leaf, k } of leafList) {
-            if (leaf.subtotal && sourceOf(leaf.measure).roles?.measure) wholeMeasures.set(keyOf(sourceOf(leaf.measure)), columnOf(k, sourceOf(leaf.measure)).values);
+            const source = sourceOf(leaf.measure);
+            if (!leaf.subtotal || !(source.roles?.measure || source.roles?.compare)) continue;
+            const column = columnOf(k, source);
+            wholeMeasures.set(keyOf(source), column.values);
+            if (rowLevels.length > 1) grandLevelWholes.set(keyOf(source), levelWholeAt(k));
+            const whole = columnWholeOf(column);
+            if (whole) grandWholes.set(keyOf(source), whole.value);
         }
     }
     const categorical: MatrixCategorical = {
@@ -251,6 +330,8 @@ export function categoricalOf(dataView: DataView | undefined): DataView | undefi
         values,
         [MATRIX_LEVELS]: { rows: rowLevels, columns: columnLevels },
         ...(wholeMeasures.size ? { [WHOLE_MEASURES]: wholeMeasures } : {}),
+        ...(grandWholes.size ? { [GRAND_WHOLES]: grandWholes } : {}),
+        ...(grandLevelWholes.size ? { [GRAND_LEVEL_WHOLES]: grandLevelWholes } : {}),
     };
     return { ...dataView, categorical };
 }

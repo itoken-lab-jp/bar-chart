@@ -192,6 +192,19 @@ export const LEGEND_BAR_ITEM_ITEMS: powerbi.IEnumMember[] = [
     { value: LEGEND_BAR_ITEMS.single, displayName: "1 つにまとめる" },
 ];
 
+/** 凡例の形式：印と名前の並びか、値も出す表か */
+export const LEGEND_FORMS = {
+    standard: "standard",
+    totals: "totals",
+    items: "items",
+} as const;
+
+export const LEGEND_FORM_ITEMS: powerbi.IEnumMember[] = [
+    { value: LEGEND_FORMS.standard, displayName: "標準" },
+    { value: LEGEND_FORMS.totals, displayName: "表（合計）" },
+    { value: LEGEND_FORMS.items, displayName: "表（項目ごと）" },
+];
+
 /** 比較レイヤーの手前の棒を置く側。縦棒は右・左、横棒は下・上 */
 export const COMPARE_DIRECTIONS = {
     rightFront: "rightFront",
@@ -1076,6 +1089,21 @@ class LabelTargetItem extends FormattingSettingsCard {
     }
 }
 
+/** 凡例の表の「比較の並べ方」 */
+export const COMPARE_LAYOUTS = { series: "series", layer: "layer" };
+export const COMPARE_LAYOUT_ITEMS: powerbi.IEnumMember[] = [
+    { value: COMPARE_LAYOUTS.series, displayName: "凡例ごと" },
+    { value: COMPARE_LAYOUTS.layer, displayName: "比較ごと" },
+];
+
+/** 凡例の表の「階層の合計」。ほかに、X 軸の階層の列の queryName を値にとる */
+export const LEVEL_TOTALS = { nearest: "nearest", all: "all", none: "none" };
+const LEVEL_TOTAL_ITEMS: powerbi.IEnumMember[] = [
+    { value: LEVEL_TOTALS.nearest, displayName: "1 つ上の階層" },
+    { value: LEVEL_TOTALS.all, displayName: "すべて" },
+    { value: LEVEL_TOTALS.none, displayName: "なし" },
+];
+
 export { LEGEND_POSITIONS, LEGEND_POSITION_ITEMS, standardLegendPosition, legendPlacementValue };
 export { TITLE_STYLES, TITLE_STYLE_ITEMS, LABEL_ORIENTATIONS, LABEL_ORIENTATION_ITEMS };
 
@@ -1087,6 +1115,46 @@ export class LegendCardSettings extends FormattingSettingsCompositeCard {
     private parts = legendParts({ showDisplayName: "表示", titleShow: true, font: { controlName: "font", displayName: "フォント", size: 10 } });
     show = this.parts.show;
     topLevelSlice = this.show;
+    /** 印と名前の並び（標準）か、値の表か。表の列は届いたデータから決める */
+    form = new formattingSettings.ItemDropdown({
+        name: "form",
+        displayName: "形式",
+        description: "表（合計）：グラフの右に系列ごとの合計と構成比。表（項目ごと）：棒の位置にそろえて項目ごとの値（縦棒は下、横棒は右）。連続の日付の軸では月などの期間ごと。表が入らない大きさでは標準",
+        items: LEGEND_FORM_ITEMS,
+        value: LEGEND_FORM_ITEMS[0],
+    });
+    /** 表（合計）の構成比の列（表（合計）のときだけ出す。syncRows） */
+    showShare = new formattingSettings.ToggleSwitch({
+        name: "showShare",
+        displayName: "構成比",
+        description: "率・平均のように足しても全体にならない値と、負の値があるときは、オンでも表示しない",
+        value: true,
+    });
+    /** 表の、系列をまとめた行（横棒の項目ごとの表では列）。標準の凡例では出さない（syncRows） */
+    showTotal = new formattingSettings.ToggleSwitch({
+        name: "showTotal",
+        displayName: "合計",
+        description: "凡例をまとめた値の行（横棒の項目ごとの表では列）。率・平均では「全体」と表示する",
+        value: true,
+    });
+    /** 表（項目ごと）に、上の階層の値ごとの合計を出すか。選択肢は X 軸の階層なので、update のたびに applyLevelTotals で組み直す */
+    levelTotals = new formattingSettings.ItemDropdown({
+        name: "levelTotals",
+        displayName: "階層の合計",
+        description: "X 軸の階層ごとの合計（縦棒は表の下、横棒は表の右）。率・平均では、足さずに Power BI が計算した値を表示する",
+        items: LEVEL_TOTAL_ITEMS,
+        value: LEVEL_TOTAL_ITEMS[0],
+        visible: false,
+    });
+    /** 横棒の右の表で、比較（予定・実績など）の値をどうまとめるか。比較と凡例の両方があるときだけ出す（applyCompareLayout） */
+    compareLayout = new formattingSettings.ItemDropdown({
+        name: "compareLayout",
+        displayName: "比較の並べ方",
+        description: "凡例ごと：製品 A の実績・予定、製品 B の実績・予定の順。比較ごと：実績の製品 A・製品 B、予定の製品 A・製品 B の順",
+        items: COMPARE_LAYOUT_ITEMS,
+        value: COMPARE_LAYOUT_ITEMS[0],
+        visible: false,
+    });
     position = this.parts.position;
     /** 上下に置いた凡例の行数（左右に置いたときは出さない。syncRows） */
     rows = this.parts.rows;
@@ -1142,22 +1210,49 @@ export class LegendCardSettings extends FormattingSettingsCompositeCard {
     optionsGroup = new FormattingSettingsGroup({
         name: "legendOptions",
         displayName: "オプション",
-        slices: [this.position, this.rows, this.showBars, this.barItems, this.showLines, this.markerStyle, this.matchLineColor, this.reverseOrder],
+        slices: [this.form, this.showTotal, this.levelTotals, this.compareLayout, this.showShare, this.position, this.rows, this.showBars, this.barItems, this.showLines, this.markerStyle, this.matchLineColor, this.reverseOrder],
     });
     textGroup = this.parts.textGroup;
     titleGroup = this.parts.titleGroup;
 
     groups = [this.optionsGroup, this.textGroup, this.titleGroup];
 
-    /** 行数は、位置が上・下のときだけ出す */
+    /** 今の形式 */
+    formValue(): string {
+        return String(this.form.value?.value ?? LEGEND_FORMS.standard);
+    }
+
+    /** 行数は、位置が上・下のときだけ出す。表は置き場所が決まっているので、位置と行数を出さない */
     syncRows(): void {
         this.parts.syncRows();
+        const form = this.formValue();
+        this.showTotal.visible = form !== LEGEND_FORMS.standard;
+        this.showShare.visible = form === LEGEND_FORMS.totals;
+        this.position.visible = form === LEGEND_FORMS.standard;
+        if (form !== LEGEND_FORMS.standard) this.rows.visible = false;
+        // 合計の表は値の大きい順で始まり、見出しで並べ替えるので、凡例の順は使わない
+        this.reverseOrder.visible = form !== LEGEND_FORMS.totals;
+    }
+
+    /** 階層の合計の選択肢を、X 軸の上の階層（棒に近い順）で組み直す。階層が無いか、表（項目ごと）でなければ出さない */
+    applyLevelTotals(levels: powerbi.IEnumMember[], current: string): void {
+        const [nearest, all, none] = LEVEL_TOTAL_ITEMS;
+        const items = [nearest, ...levels, ...(levels.length > 1 ? [all] : []), none];
+        this.levelTotals.items = items;
+        this.levelTotals.value = items.find((item) => item.value === current) ?? nearest;
+        this.levelTotals.visible = levels.length > 0 && this.formValue() === LEGEND_FORMS.items;
+    }
+
+    /** compared は、横棒で、系列に分けた棒に比較レイヤーがあるとき */
+    applyCompareLayout(compared: boolean): void {
+        this.compareLayout.visible = compared && this.formValue() === LEGEND_FORMS.items;
     }
 
     /** 折れ線の印の項目は、折れ線があるときだけ出す */
     /** 棒の項目の出し方は、系列に分けた棒があるときだけ出す */
     applySeries(seriesMode: boolean): void {
-        this.barItems.visible = seriesMode;
+        // 表は系列ごとの値を出すので、1 つにはまとめない
+        this.barItems.visible = seriesMode && this.formValue() === LEGEND_FORMS.standard;
     }
 
     /**

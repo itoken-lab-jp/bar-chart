@@ -67,10 +67,35 @@
 }
 
 /* 凡例。項目のクリックで系列を選ぶ */
-.unit-bar-legend {
+.unit-bar-legend,
+.unit-bar-table {
     .legend-item {
         cursor: pointer;
     }
+}
+
+/* 凡例の表。行の当たりは文字の色を薄く敷き、マウスを乗せたときだけ見せる */
+.unit-bar-table-text {
+    font-variant-numeric: tabular-nums;
+}
+
+.unit-bar-table-hit {
+    fill: currentColor;
+    fill-opacity: 0;
+}
+
+.unit-bar-table-sort {
+    cursor: pointer;
+}
+
+.legend-item:hover .unit-bar-table-hit,
+.unit-bar-table-sort:hover .unit-bar-table-hit {
+    fill-opacity: 0.06;
+}
+
+.unit-bar-table-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: #94a3b8 rgba(0, 0, 0, 0.06);
 }
 
 .data-label {
@@ -107,6 +132,7 @@
 /* 押せるもの（棒・凡例の項目・階層の区切り・パレートのランク）は、マウスで押したときはフォーカスの枠を出さない。キーボードで移ったときだけ出す */
 .bar-item:focus:not(:focus-visible),
 .legend-item:focus:not(:focus-visible),
+.unit-bar-table-sort:focus:not(:focus-visible),
 .level-hit:focus:not(:focus-visible),
 .pareto-rank:focus:not(:focus-visible) {
     outline: none;
@@ -115,6 +141,7 @@
 /* キーで移ったときの枠。色は描画側が --focus-color で渡す（ハイコントラストでは選択の色） */
 .bar-item:focus-visible,
 .legend-item:focus-visible,
+.unit-bar-table-sort:focus-visible,
 .level-hit:focus-visible,
 .pareto-rank:focus-visible {
     outline: 2px solid var(--focus-color, #252423);

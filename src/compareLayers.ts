@@ -9,7 +9,7 @@ import DataViewMatrixNode = powerbi.DataViewMatrixNode;
 import IVisualHost = powerbi.extensibility.visual.IVisualHost;
 
 import { CALCULATION_MODES, COMPARE_DIRECTIONS, COMPARE_ORDERS, MAX_COMPARE_LAYERS, STACK_OWN, VisualFormattingSettingsModel } from "./settings";
-import { categoricalOf, wholeMeasureValuesOf } from "./matrixDataView";
+import { categoricalOf, sameAmount, wholeMeasureValuesOf } from "./matrixDataView";
 import {
     CalculationRuntime,
     CompareSettings,
@@ -24,10 +24,12 @@ import {
     transform,
     tooltipStackOf,
     unionLabelRoom,
+    LegendTableValues,
 } from "./viewModel";
 import { tooltipItemsOf } from "./tooltip";
 import { labelLayersOf, layerOpacity } from "./layout";
-import { formatOfColumn, nameTextOf } from "./shared/dataValue";
+import { maxOf } from "./shared/minMax";
+import { formatOfColumn, nameTextOf, numberOf as cellNumberOf } from "./shared/dataValue";
 
 /** 比較レイヤー 1 枚ぶんの元データ。view はこのレイヤーを「値」として読む DataView */
 interface LayerSource {
@@ -160,7 +162,8 @@ export function transformWithLayers(
         layerLabelRooms,
         layerTooltips: [merged.tooltip, ...backs.map((vm) => vm.tooltip)],
         legendEntries,
-        legend: { ...merged.legend, show: (settings.legend.show.value ?? true) && legendEntries.length > 0 && (merged.seriesMode || merged.legend.show || legendEntries.length > 1) },
+        ...(merged.legendTables ? { legendTables: sameDigits([...merged.legendTables, ...backs.flatMap((vm) => vm.legendTables ?? [])]) } : {}),
+        legend: { ...merged.legend, show: (settings.legend.show.value ?? true) && legendEntries.length > 0 && (merged.seriesMode || merged.legend.show || legendEntries.length > 1), tableOnly: legendEntries.length > 1 ? undefined : merged.legend.tableOnly },
         // リボンは系列の棒の端をつなぐので、幅を割ったレイヤーの棒とは合わない。比較のあいだは描かない
         ribbons: { ...merged.ribbons, show: false },
         ...(split?.warning ? { compareWarning: split.warning } : {}),
@@ -230,6 +233,8 @@ export function splitByCompareBy(
             ? `重ねられるのは ${MAX_COMPARE_LAYERS} 枚までです。「比較の列」の ${ordered.slice(MAX_COMPARE_LAYERS).map((key) => nameOf(values.get(key))).join("・")} は描いていません。`
             : undefined;
 
+    const wholeCellsOf = compareWholesOf(matrix.rows.root, depth, keyOf);
+
     const layerOf = (key: string): LayerSource => {
         const strip = (node: DataViewMatrixNode, level: number): DataViewMatrixNode => {
             // カテゴリのいちばん下の節点：その値の子の値を自分の値にして、比較の列の段を外す
@@ -241,6 +246,8 @@ export function splitByCompareBy(
             return { ...node, children: (node.children ?? []).filter((child) => !child.isSubtotal).map((child) => strip(child, level + 1)) };
         };
         const root = strip(matrix.rows.root, -1);
+        const wholeCells = wholeCellsOf(key);
+        if (wholeCells) root.children = [...(root.children ?? []), { level: 0, isSubtotal: true, values: wholeCells }];
         return {
             name: nameOf(values.get(key)),
             view: {
@@ -250,6 +257,43 @@ export function splitByCompareBy(
         };
     };
     return { layers: ordered.map(layerOf), name: levels[depth].sources[0]?.displayName ?? "", ...(warning ? { warning } : {}) };
+}
+
+/**
+ * 「比較の列」の値ごとの、カテゴリをまとめた全体の値。届く総計は比較の列の値（予定・実績など）を全部まとめたものなので、
+ * すべてのセルを足して総計と同じになる（足せるメジャー）ときだけ、値ごとに足して作る。率などは値ごとの全体の値が分からないので作らない。
+ * 総計が届いていなければ、どの値でも undefined
+ */
+function compareWholesOf(root: DataViewMatrixNode, depth: number, keyOf: (value: unknown) => string): (key: string) => DataViewMatrixNode["values"] | undefined {
+    const total = root.children?.find((node) => node.isSubtotal && node.values)?.values;
+    if (!total) return () => undefined;
+    const sums = new Map<string, Record<string, number>>();
+    const all: Record<string, { sum: number; size: number }> = {};
+    const walk = (node: DataViewMatrixNode, level: number) => {
+        for (const child of node.children ?? []) {
+            if (child.isSubtotal) continue;
+            if (level < depth) {
+                walk(child, level + 1);
+                continue;
+            }
+            const own = sums.get(keyOf(child.value)) ?? {};
+            sums.set(keyOf(child.value), own);
+            for (const [k, cell] of Object.entries(child.values ?? {})) {
+                const value = cellNumberOf(cell.value as powerbi.PrimitiveValue) ?? 0;
+                own[k] = (own[k] ?? 0) + value;
+                const whole = (all[k] ??= { sum: 0, size: 0 });
+                whole.sum += value;
+                whole.size += Math.abs(value);
+            }
+        }
+    };
+    walk(root, 0);
+    const additive = Object.entries(total).filter(([k, cell]) => sameAmount(all[k]?.sum ?? 0, cellNumberOf(cell.value as powerbi.PrimitiveValue) ?? 0, all[k]?.size ?? 0));
+    return (key) => {
+        const own = sums.get(key);
+        if (!own) return undefined;
+        return Object.fromEntries(additive.filter(([k]) => own[k] !== undefined).map(([k, cell]) => [k, { ...cell, value: own[k] }])) as DataViewMatrixNode["values"];
+    };
 }
 
 /**
@@ -559,4 +603,10 @@ export function nextVisibleLayers(current: number[], layer: number, multiSelect:
     if (!multiSelect) return current.length === 1 && current[0] === layer ? [] : [layer];
     const next = current.includes(layer) ? current.filter((l) => l !== layer) : [...current, layer];
     return next.sort((a, b) => a - b);
+}
+
+/** 比較レイヤーの表の値の、小数の桁をそろえる（多いほうに合わせる） */
+function sameDigits(tables: LegendTableValues[]): LegendTableValues[] {
+    const digits = maxOf(tables.map((table) => table.digits ?? 0));
+    return tables.map((table) => (table.digits === null || table.digits === digits ? table : table.withDigits(digits)));
 }

@@ -1356,6 +1356,36 @@
                         "bool": true
                     }
                 },
+                "form": {
+                    "displayName": "形式",
+                    "type": {
+                        "enumeration": []
+                    }
+                },
+                "showTotal": {
+                    "displayName": "合計",
+                    "type": {
+                        "bool": true
+                    }
+                },
+                "levelTotals": {
+                    "displayName": "階層の合計",
+                    "type": {
+                        "enumeration": []
+                    }
+                },
+                "compareLayout": {
+                    "displayName": "比較の並べ方",
+                    "type": {
+                        "enumeration": []
+                    }
+                },
+                "showShare": {
+                    "displayName": "構成比",
+                    "type": {
+                        "bool": true
+                    }
+                },
                 "position": {
                     "displayName": "位置",
                     "type": {

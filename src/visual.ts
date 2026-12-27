@@ -14,6 +14,7 @@ import { syncToneColors } from "./shared/formatCards";
 
 import "./../style/visual.less";
 import { App } from "./App";
+import { needsWholes } from "./legendTable";
 import { hasBrowserMenu } from "./shared/copyImage";
 import { VisualFormattingSettingsModel, CALCULATION_MODES, STACK_OWN, StackTarget } from "./settings";
 import {
@@ -29,7 +30,7 @@ import {
 
 /** 保存の応答（update）を待つ上限 (ms)。過ぎたら、保存に失敗したものとして読み戻しを受け付ける */
 const PENDING_TIMEOUT_MS = 5000;
-import { savedCumulativeReset, lineTooltipItems, ribbonTooltipItems, ViewModel, DataPoint, TRUNCATED_TITLE, TRUNCATED_NOTICE, SERIES_TRUNCATED_TITLE, SERIES_TRUNCATED_NOTICE, LINE_RATIO_WARNING_TITLE, VALUE_LINE_WARNING_TITLE } from "./viewModel";
+import { savedCumulativeReset, savedLevelTotals, lineTooltipItems, ribbonTooltipItems, ViewModel, DataPoint, TRUNCATED_TITLE, TRUNCATED_NOTICE, SERIES_TRUNCATED_TITLE, SERIES_TRUNCATED_NOTICE, LINE_RATIO_WARNING_TITLE, VALUE_LINE_WARNING_TITLE } from "./viewModel";
 import { ColorOrder } from "./shared/colorOrder";
 import { showTooltipAt } from "./shared/tooltip";
 import { GuardedRenderer } from "./shared/renderGuard";
@@ -89,6 +90,16 @@ export class Visual implements IVisual {
     private pendingAt = 0;
     /** 同じ状態を何度も当て直さないための印 */
     private lastRestoredVisualState: string | null = null;
+    /** 保存を頼んだ「全体の値を受け取るか」。保存が返ったら null */
+    private requestedWholes: boolean | null = null;
+    /** 保存した値と、描いた表の要る値が最後にそろったときの値 */
+    private settledWholes: boolean | null = null;
+    /** 保存した値と要る値がそろっていなくても、保存を頼まない書式。ほかの書式が変わったら null */
+    private heldWholes: string | null = null;
+    /** 編集中の更新を 1 度でも受けたか */
+    private sawFormat = false;
+    /** 描いた凡例の表が、全体の値を使うか */
+    private wantsWholes = false;
     /** 操作を受け付けるか（ダッシュボードのタイルに固定すると false）。false なら切り替えボタンを出さない */
     private allowInteractions = true;
     /**
@@ -186,6 +197,7 @@ export class Visual implements IVisual {
             this.truncated = { rows: counts.rows >= ROW_LIMIT, series: counts.series >= SERIES_LIMIT };
             this.restoreVisualState(options.dataViews?.[0]);
             this.build(options);
+            this.requestWholes(options);
         });
         // 描けなかったら、選択が外から変わっても前の内容で描き直さない（消した前の絵が戻る）
         if (!rendered) this.renderLatest = null;
@@ -219,6 +231,7 @@ export class Visual implements IVisual {
             visibleLayers: this.visibleLayers,
             colorOrder: this.colorOrder,
         });
+        this.wantsWholes = needsWholes(viewModel);
         // 警告は描き直すたびに消えるので、そのたびに出し直す。アイコンは 1 つしか出せないので、2 つあれば本文を並べる
         displayWarnings(this.host, [
             this.truncated.rows && { title: TRUNCATED_TITLE, detail: TRUNCATED_NOTICE },
@@ -253,6 +266,8 @@ export class Visual implements IVisual {
         // 出し分けは描画に使ったのと同じ条件で（パレートの累積比の線は「折れ線の値」に数えない、第 2 Y 軸は描くときだけ、など）
         this.formattingSettings.applyCardVisibility(viewModel.pane ?? false, false, viewModel.measureGroups ?? false);
         this.formattingSettings.legend.applySeries(viewModel.seriesMode);
+        this.formattingSettings.legend.applyCompareLayout(viewModel.orientation === "horizontal" && viewModel.seriesMode && viewModel.compareLayers.length > 1);
+        this.formattingSettings.legend.applyLevelTotals(viewModel.legend.levels ?? [], savedLevelTotals(options.dataViews?.[0]));
         // 「比較値」「比較の列」が無ければ「比較」のカードは出さない。「手前にする値」は「比較の列」のときだけ
         this.formattingSettings.compare.visible = hasRole(options.dataViews?.[0], "compare") || hasRole(options.dataViews?.[0], "compareBy");
         this.formattingSettings.compare.applyCompareBy(hasRole(options.dataViews?.[0], "compareBy"));
@@ -395,6 +410,40 @@ export class Visual implements IVisual {
             // 保存に失敗しても、このセッションの見た目は保つ
             this.pendingVisualState = null;
             console.error("累計の状態を保存できませんでした", error);
+        }
+    }
+
+    /**
+     * 凡例の表が全体の値か上の階層の小計を使うとき（needsWholes）だけ、行の総計を Power BI に頼む。頼むかはレポートに保存した subTotals.rowSubtotals で決まる
+     * （capabilities の subtotals）。ほかの形式では頼まず、問い合わせを増やさない。保存するのは編集中だけで、同じ値は続けて保存しない。
+     *
+     * この保存も「元に戻す」の 1 回に数えられる。形式の変更を元に戻すと、先にこの設定だけが戻るので、そこで保存し直すと形式まで戻れなくなり、やり直しも消える。
+     * Desktop は「元に戻す」のたびにビジュアルを作り直すので、前の状態は覚えておけない。作られて最初の更新でそろっていなければ保存せず、
+     * 書式が変わるのを見てから保存する。作り直されずに保存した値だけが変わったときも同じ
+     */
+    private requestWholes(options: VisualUpdateOptions): void {
+        const dataView = options.dataViews?.[0];
+        if (!dataView?.metadata || !isEditing(options)) return;
+        const wanted = this.wantsWholes;
+        const saved = dataView.metadata.objects?.subTotals?.rowSubtotals === true;
+        if (wanted === saved) {
+            this.requestedWholes = null;
+            this.settledWholes = wanted;
+            this.heldWholes = null;
+            this.sawFormat = true;
+            return;
+        }
+        if (this.requestedWholes === wanted) return;
+        const format = JSON.stringify({ ...dataView.metadata.objects, subTotals: undefined });
+        if (!this.sawFormat || this.settledWholes === wanted) this.heldWholes ??= format;
+        this.sawFormat = true;
+        if (this.heldWholes === format) return;
+        this.heldWholes = null;
+        this.requestedWholes = wanted;
+        try {
+            this.host.persistProperties({ merge: [{ objectName: "subTotals", properties: { rowSubtotals: wanted }, selector: null }] });
+        } catch (error) {
+            console.error("全体の値を受け取る設定を保存できませんでした", error);
         }
     }
 

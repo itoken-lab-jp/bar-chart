@@ -42,6 +42,9 @@ import {
     LinesCardSettings,
     legendPlacementValue,
     LEGEND_BAR_ITEMS,
+    COMPARE_LAYOUTS,
+    LEGEND_FORMS,
+    LEVEL_TOTALS,
     LINE_BLANKS,
     LINE_AXES,
     AXIS_KINDS,
@@ -63,7 +66,7 @@ import {
 } from "./unitUtils";
 import { labelMayGoOutside, outsideLabelHeadroomOf, outsideLabelLengthOf, totalLabelLengthOf, totalLabelSpotsOf } from "./labelLines";
 import { collapseOthers, lineIndependenceOf } from "./others";
-import { categoricalOf, isPlaceholderCategory, withCategoryOf, withPlaceholderCategory, withSeriesOf } from "./matrixDataView";
+import { categoricalOf, columnWholeOf, grandLevelWholeOf, grandWholeOf, isPlaceholderCategory, LevelWhole, levelWholeOf, sameAmount, wholeMeasureValuesOf, withCategoryOf, withPlaceholderCategory, withSeriesOf } from "./matrixDataView";
 import { TooltipSource, TooltipStack, TooltipColumn, tooltipColumnOf, formatTooltipValue, categoryTooltipRows, BLANK_TEXT } from "./tooltip";
 import { ticksUpTo, tickCountOf, boundOf, niceDomain, recommendedTickCount } from "./shared/ticks";
 import { localeNumber } from "./shared/localeNumber";
@@ -362,6 +365,58 @@ export interface LegendItemInfo {
     layerOpacity?: number;
 }
 
+/** 凡例の表の、系列（か線）1 本の全体の値 */
+export interface LegendWhole {
+    /** 全体の値。Power BI から届いていなければ undefined、空白なら null */
+    value: number | null | undefined;
+    text: string;
+}
+
+/** 表に合計を出す、上の階層 1 段 */
+export interface LegendLevel {
+    name: string;
+    /** 届いた階層の、上から何段目か（0 から） */
+    depth: number;
+    /** 同じ値が続くカテゴリの範囲（categoryGroups の添字。両端を含む） */
+    runs: Array<{ from: number; to: number }>;
+}
+
+/** 凡例を表で出すときの値（レイヤー 1 枚ぶん） */
+export interface LegendTableValues {
+    /** 棒の値の小数の桁。桁が書式で決まっているときと、値ごとに単位が変わるときは null */
+    digits: number | null;
+    /** 棒の値の小数の桁を変えた表（比較レイヤーのあいだで桁をそろえる） */
+    withDigits: (digits: number) => LegendTableValues;
+    /** 系列の番号ごとの全体の値と、値の書き方 */
+    bars: LegendWhole[];
+    barText: (seriesIndex: number, value: number) => string;
+    /** 線の番号ごとの全体の値と、値の書き方 */
+    lines: LegendWhole[];
+    lineText: (lineIndex: number, value: number) => string;
+    /** 系列をまとめた全体の値。系列どうしを足す意味が無ければ（単位の違うメジャーの並びなど）null */
+    total: LegendWhole | null;
+    /** 系列をまとめた値（categoryGroups と同じ並び）。total が null なら null */
+    categoryTotals: LegendWhole[] | null;
+    /** 棒の、カテゴリをまたいだ値を足してよいか（足すと Power BI の全体の値になり、累計していない） */
+    summable: boolean;
+    /**
+     * 上の階層の値でまとめた値（Power BI の小計）。index はその値の中のカテゴリ（categoryGroups の添字）、series を null にすると系列をまとめた値。
+     * 届いていなければ undefined
+     */
+    levelWhole: (series: number | null, index: number, depth: number) => number | null | undefined;
+    /** 線の、上の階層の値でまとめた値。届いていなければ undefined */
+    lineLevelWhole: (lineIndex: number, index: number, depth: number) => number | null | undefined;
+    /** 線の番号ごとの、カテゴリ（categoryGroups の添字）をまとめた値。率の線は分子と分母を足してから割る。足せない線は undefined */
+    lineSums: Array<((indexes: number[]) => number | null) | undefined>;
+    /** 一緒に出す値から桁を決めた、棒・線の値の書き方 */
+    barWriter: (seriesIndex: number, values: Array<number | null>) => (value: number) => string;
+    lineWriter: (lineIndex: number, values: Array<number | null>) => (value: number) => string;
+    /** 見出しを「合計」にするか。カテゴリごとの値を足すと全体の値になるとき。全体の値を頼んでいなければ、系列の値を足すと系列をまとめた値になるとき */
+    additive: boolean;
+    /** 構成比を出せるか（系列の全体の値を足すと total になり、負の値が無い） */
+    shareable: boolean;
+}
+
 /** 折れ線のマーカー */
 export type MarkerSettings = LineMarkerValues;
 
@@ -408,6 +463,20 @@ export interface TotalLabelsSettings {
 export interface LegendInfo {
     /** 描くか（複数系列で、凡例カードが オン のとき） */
     show: boolean;
+    /** 形式（LEGEND_FORMS）。無ければ標準 */
+    form?: string;
+    /** 表（合計）に構成比の列を出すか */
+    showShare?: boolean;
+    /** 表に、系列をまとめた行を出すか */
+    showTotal?: boolean;
+    /** 比較レイヤーの値の並べ方（COMPARE_LAYOUTS）。横棒の右の表だけが使う */
+    compareLayout?: string;
+    /** 「階層の合計」の選択肢（X 軸の上の階層。棒に近い順） */
+    levels?: powerbi.IEnumMember[];
+    /** 表（項目ごと）に合計を出す、上の階層（棒に近い順） */
+    levelTotals?: LegendLevel[];
+    /** 系列が 1 本で、表（項目ごと）のときだけ出す（表が入らなければ凡例も出さない） */
+    tableOnly?: boolean;
     /** 折れ線の印（LEGEND_MARKER_STYLES） */
     markerStyle: string;
     /** 折れ線のマーカーを線の色で塗る */
@@ -672,6 +741,8 @@ export interface ViewModel {
     legend: LegendInfo;
     /** 凡例に並べる項目（棒の系列 → 折れ線） */
     legendEntries: LegendItemInfo[];
+    /** 凡例を表で出すときの値（比較レイヤーの順。レイヤーが無ければ 1 つ）。標準の凡例なら無し */
+    legendTables?: LegendTableValues[];
     totalLabels: TotalLabelsSettings;
     /** プロット領域の背景色。塗らないなら null（ハイコントラストでも塗らない） */
     plotArea: PlotAreaFill | null;
@@ -1731,6 +1802,34 @@ export function savedCumulativeReset(dataView: DataView | undefined, calc: Visua
     return String((value && typeof value === "object" ? value.value : value) ?? CUMULATIVE_RESET_NONE);
 }
 
+/** 書式の「階層の合計」。選択肢はデータ次第なので、savedCumulativeReset と同じく保存先から直接読む */
+export const savedLevelTotals = (dataView: DataView | undefined): string => savedChoiceText(dataView?.metadata?.objects?.legend?.levelTotals) || LEVEL_TOTALS.nearest;
+
+/**
+ * 凡例の表に合計を出せる、X 軸の上の階層（棒に近い順）。commonDepth は軸から外した、共通の親の段の数。
+ * 値の大きい順などで同じ値のカテゴリが離れている階層は、1 か所に合計を置けないので外す
+ */
+export function legendLevelsOf(categoryGroups: Array<Pick<CategoryGroup, "levelKeys">>, levelNames: string[], commonDepth: number): LegendLevel[] {
+    const levels: LegendLevel[] = [];
+    for (let shown = levelNames.length - 2; shown >= 0; shown--) {
+        const runs: LegendLevel["runs"] = [];
+        const seen = new Set<string>();
+        let last: string | null = null;
+        const split = categoryGroups.some(({ levelKeys }, i) => {
+            const key = JSON.stringify(levelKeys.slice(0, shown + 1));
+            if (key === last) {
+                runs[runs.length - 1].to = i;
+                return false;
+            }
+            last = key;
+            runs.push({ from: i, to: i });
+            return seen.size === seen.add(key).size;
+        });
+        if (!split && runs.length) levels.push({ name: levelNames[shown], depth: shown + commonDepth, runs });
+    }
+    return levels;
+}
+
 /**
  * 閲覧者の操作（グラフの上の累計の切り替えボタン・区切り）。visual.ts が保存済みの状態から作る。
  * 無ければ書式の値どおり
@@ -2399,6 +2498,8 @@ function* buildSteps(
                     format: valueFormatter.getFormatStringByColumn(column.source),
                     objects: splitObjectsOf(group.objects, column.source.objects),
                     values: numbersAt(column),
+                    whole: columnWholeOf(column)?.value,
+                    levelWhole: levelWholeOf(column),
                     ...(column.highlights ? { highlights: numbersAt(column, true) } : {}),
                     series: { group, measureKey: key, measureName: column.source.displayName },
                 },
@@ -2423,6 +2524,9 @@ function* buildSteps(
             format: valueFormatter.getFormatStringByColumn(source),
             objects: source.objects,
             values: valuesOf(false),
+            // 凡例ごとの列で届いた（列の小計が無い）ときは、全体の値が 1 つに決まらない
+            whole: columns.length === 1 ? columnWholeOf(columns[0])?.value : undefined,
+            levelWhole: columns.length === 1 ? levelWholeOf(columns[0]) : undefined,
             ...(columns.some((c) => c.highlights) ? { highlights: valuesOf(true) } : {}),
         };
     });
@@ -2449,6 +2553,24 @@ function* buildSteps(
     const denominatorList = [...denominatorColumns.values()];
     const sharedDenominator = denominatorList.length === 1;
     const lineWarning = numeratorList.length !== denominatorList.length && !(sharedDenominator && numeratorList.length > 0) ? LINE_RATIO_WARNING : undefined;
+    const ratioOfWholes = (
+        numerators: DataViewValueColumn[],
+        denominators: DataViewValueColumn[],
+        wholeOf: (column: DataViewValueColumn) => number | null | undefined
+    ): number | null | undefined => {
+        const wholes = [numerators, denominators].map((columns) => columns.map(wholeOf));
+        if (wholes.some((list) => !list.length || list.some((whole) => whole === undefined))) return undefined;
+        const [numerator, denominator] = wholes.map((list) => list.reduce<number>((sum, whole) => sum + (whole ?? 0), 0));
+        return denominator === 0 ? null : numerator / denominator;
+    };
+    /** 分子・分母それぞれの全体の値を、系列をまたいで足してから割った率。どれかの列に全体の値が無ければ undefined */
+    const wholeRatioOf = (numerators: DataViewValueColumn[], denominators: DataViewValueColumn[]): number | null | undefined =>
+        ratioOfWholes(numerators, denominators, (column) => columnWholeOf(column)?.value);
+    /** wholeRatioOf の、上の階層の値ごと */
+    const levelRatioOf =
+        (numerators: DataViewValueColumn[], denominators: DataViewValueColumn[]): LevelWhole =>
+        (row, depth) =>
+            ratioOfWholes(numerators, denominators, (column) => levelWholeOf(column)?.(row, depth));
     /** 系列をまたいだ合計。すべて空白なら空白 */
     const seriesSumOf = (columns: DataViewValueColumn[], i: number, highlights = false): number | null => {
         const vals = numbersOf(columns, i, highlights);
@@ -2462,10 +2584,13 @@ function* buildSteps(
             const group = def.series!.group;
             const denominator = group.values.find((c) => c.source?.roles?.lineRatioDenominator && keyOfColumn(c) === denominatorKey);
             const ratio = { numerators: def.values, denominators: numbersAt(denominator) };
+            const numerator = group.values.find((c) => c.source?.roles?.lineRatioNumerator && keyOfColumn(c) === key)!;
             const highlightRatio = def.highlights && denominator?.highlights ? { numerators: def.highlights, denominators: numbersAt(denominator, true) } : undefined;
             return {
                 ...def,
                 values: divideRatio(ratio.numerators, ratio.denominators),
+                whole: denominator ? wholeRatioOf([numerator], [denominator]) : undefined,
+                levelWhole: denominator ? levelRatioOf([numerator], [denominator]) : undefined,
                 ratio,
                 ...(highlightRatio ? { highlights: divideRatio(highlightRatio.numerators, highlightRatio.denominators), highlightRatio } : { highlights: undefined }),
             };
@@ -2493,6 +2618,8 @@ function* buildSteps(
             format: valueFormatter.getFormatStringByColumn(source),
             objects: source.objects,
             values: divideRatio(ratio.numerators, ratio.denominators),
+            whole: wholeRatioOf(numerators, denominators),
+            levelWhole: levelRatioOf(numerators, denominators),
             ratio,
             ...(highlightRatio ? { highlights: divideRatio(highlightRatio.numerators, highlightRatio.denominators), highlightRatio } : {}),
         };
@@ -3092,10 +3219,17 @@ function* buildSteps(
 
     // 凡例（複数系列のときだけ描く）。値が複数で凡例のフィールドが無いときは、標準と同じくタイトルを出さない
     const lg = settings.legend;
+    // 「積む柱」は系列と値が 1 対 1 に対応しないので、標準のまま。パレートの合計は、系列が 1 つで累積比にも全体の値が無いので、標準のまま
+    const savedLegendForm = getDropdownValue(lg.form.value, LEGEND_FORMS.standard);
+    const legendForm =
+        (savedLegendForm === LEGEND_FORMS.items || (savedLegendForm === LEGEND_FORMS.totals && !paretoOn)) && !basis.pillar
+            ? savedLegendForm
+            : LEGEND_FORMS.standard;
     const legendInfo: LegendInfo = {
         show: seriesMode && (lg.show.value ?? true),
         markerStyle: getDropdownValue(lg.markerStyle.value, "lineAndMarker"),
         matchLineColor: lg.matchLineColor.value ?? false,
+        ...(legendForm !== LEGEND_FORMS.standard ? { form: legendForm, showShare: lg.showShare.value ?? true, showTotal: lg.showTotal.value ?? true, compareLayout: getDropdownValue(lg.compareLayout.value, COMPARE_LAYOUTS.series) } : {}),
         position: legendPlacementValue(lg.position.value?.value),
         rows: legendRowsOf(lg.rows.value?.value),
         title: (lg.titleShow.value ?? true) ? (lg.titleText.value?.trim() || (legendSource?.displayName ?? "")) : "",
@@ -4032,18 +4166,25 @@ function* buildSteps(
         const saved = ownLabelValue(objects, "linePosition");
         return saved === LINE_LABEL_POSITIONS.above ? "above" : saved === LINE_LABEL_POSITIONS.below ? "below" : "auto";
     };
-    const lineLabelOf = (def: LineDef, secondary: boolean): LineLabelInfo => {
+    /** 線の値の書き方（データ ラベルと凡例の表） */
+    const lineTextOf = (def: LineDef, secondary: boolean, tableValues?: Array<number | null | undefined>): ((v: number) => string) => {
         const own = dataLabelsSettingsOf(dl, def.objects);
         const chosen = own.precision;
         const ownRate = rateFormatOf(numberFormatOf(def.format));
-        const digits = chosen !== "auto" ? chosen : ownRate ? "auto" : secondary ? v2Precision : precision;
         const divisor = secondary ? unitDef2.divisor : unitDef.divisor;
+        const ownDigits = chosen !== "auto" ? chosen : ownRate ? "auto" : secondary ? v2Precision : precision;
+        // 凡例の表では、同じ線の値の小数の桁をそろえる
+        const digits = tableValues && !ownRate && ownDigits === "auto" ? String(tableDigitsOf(tableValues, divisor)) : ownDigits;
         // 符号の書き方は、保存の無いペインの項目なら線のメジャーの書式の節に従う（棒のラベルと同じ）
         const sign = sectionLabelSignOf(def.format);
         // 桁区切りは線の書式（書式ペインのカスタム書式を含む）に従う
         const grouping = groupingOf(numberFormatOf(def.format));
-        const textOf = (v: number) =>
+        return (v) =>
             ownRate ? formatPercent(v, digits, ownRate.digits, sign, ownRate, grouping) : formatSigned(v, divisor, digits, sign, "", grouping);
+    };
+    const lineLabelOf = (def: LineDef, secondary: boolean): LineLabelInfo => {
+        const own = dataLabelsSettingsOf(dl, def.objects);
+        const textOf = lineTextOf(def, secondary);
         return {
             position: linePositionOf(def.objects),
             color: labelColorOf(def.objects) ?? dataLabelsSettings.color,
@@ -4267,7 +4408,7 @@ function* buildSteps(
         : EMPTY_PARETO;
 
     // 棒の項目を 1 つにまとめる：値の名前で、系列の色と混ざらない灰色の 1 項目（選ぶものは無い）
-    const singleBarItem = seriesMode && getDropdownValue(lg.barItems.value, LEGEND_BAR_ITEMS.series) === LEGEND_BAR_ITEMS.single;
+    const singleBarItem = seriesMode && legendForm === LEGEND_FORMS.standard && getDropdownValue(lg.barItems.value, LEGEND_BAR_ITEMS.series) === LEGEND_BAR_ITEMS.single;
     const allLegendEntries: LegendItemInfo[] = [
         ...(singleBarItem
             ? [{
@@ -4293,7 +4434,7 @@ function* buildSteps(
                     borderWidth: seriesStyles[index].borderWidth,
                 },
             }))
-            : lines.length && !lineOnly
+            : (lines.length || legendForm === LEGEND_FORMS.items) && !lineOnly
                 ? [{
                     kind: "bar" as const,
                     index: 0,
@@ -4318,7 +4459,9 @@ function* buildSteps(
     );
     // 表示順を反転：凡例の項目だけを逆に並べる（棒の並び・積む順は変えない）
     if (lg.reverseOrder.value ?? false) legendEntries.reverse();
-    legendInfo.show = (seriesMode || allLegendEntries.length > 1) && legendEntries.length > 0 && (lg.show.value ?? true);
+    const legendUseful = seriesMode || allLegendEntries.length > 1;
+    legendInfo.show = (legendUseful || legendForm === LEGEND_FORMS.items) && legendEntries.length > 0 && (lg.show.value ?? true);
+    if (legendInfo.show && !legendUseful) legendInfo.tableOnly = true;
     /**
      * j 本目の線のマーカーを、グラフか凡例に描くか（凡例のスタイルがマーカーなら、表示がオフでも凡例には描く）。
      * 累積比の線は線ごとの書式を持たず、「すべて」の書式で描く
@@ -4331,6 +4474,125 @@ function* buildSteps(
     // 棒の項目を外したら、凡例の欄の名前（製品など）の見出しは棒の項目の見出しなので出さない（文字で決めた見出しは残す）
     // 1 つにまとめたときも、系列の見出しは要らない
     if (seriesMode && (singleBarItem || !legendEntries.some((e) => e.kind === "bar")) && !lg.titleText.value?.trim()) legendInfo.title = "";
+
+    // --- 凡例の表 ---------------------------------------------------------
+    // 値の書き方はデータ ラベルと同じ（表示単位・桁数・符号・桁区切り）。全体の値は Power BI が計算した総計で、カテゴリごとの値を足して作らない
+    // 小数の桁が「自動」なら、桁の位置で大小を読めるよう、表に出す値の桁をそろえる
+    if (legendForm === LEGEND_FORMS.items && !paretoOn && otherRow < 0) {
+        const upper = legendLevelsOf(categoryGroups, levelNames, commonDepth);
+        legendInfo.levels = upper.map(({ name, depth }) => ({ value: levelItems[depth].value, displayName: name }));
+        const saved = savedLevelTotals(dataView);
+        const found = upper.filter(({ depth }) => levelItems[depth].value === saved);
+        legendInfo.levelTotals = saved === LEVEL_TOTALS.none ? [] : saved === LEVEL_TOTALS.all ? upper : found.length ? found : upper.slice(0, 1);
+    }
+    const legendTableValues = (given?: number): LegendTableValues => {
+        const totalsOnly = legendForm === LEGEND_FORMS.totals;
+        const wholeOf = (value: number | null | undefined, textOf: (v: number) => string): LegendWhole => ({
+            value,
+            text: value === null || value === undefined ? "" : textOf(value),
+        });
+        const barWholes = slots.map((slot) => columnWholeOf(slot.column));
+        const lineWriters = lineDefs.map((def, j) => lineTextOf(def, lineOnSecondary[j], totalsOnly ? [def.whole] : def.values));
+        const lineWholes = lineDefs.map((def, j) => wholeOf(def.whole, lineWriters[j]));
+        // 系列どうしを足せるのは、凡例のフィールドで分けた 1 つのメジャーか、積み上げたメジャー
+        const summable = seriesMode && !lineOnly && (!!legendSource || stacked);
+        const measureKey = slots[0].column.source?.queryName ?? slots[0].column.source?.displayName ?? "";
+        const known = barWholes.every((whole) => whole !== undefined);
+        const seriesSum = barWholes.reduce((sum, whole) => sum + (whole?.value ?? 0), 0);
+        const seriesSize = barWholes.reduce((sum, whole) => sum + Math.abs(whole?.value ?? 0), 0);
+        const totalValue = !summable ? undefined : legendSource ? grandWholeOf(categorical, measureKey) : known ? seriesSum : undefined;
+        const partsMakeTotal = known && totalValue !== null && totalValue !== undefined && sameAmount(seriesSum, totalValue, seriesSize);
+        // カテゴリごとの全体の値は列の小計。行をまとめた・累計したときは行が合わないので、足せる値のときだけ描いた値を足す
+        const rowTotals = legendSource && otherRow < 0 && !cumulativeEnabled ? wholeMeasureValuesOf(categorical, measureKey) : undefined;
+        const canAdd = !legendSource || partsMakeTotal || (!rowTotals && sameByRow());
+        const categoryTotals = !summable
+            ? null
+            : categoryGroups.map((g): number | null => {
+                const drawn = g.points.filter((d) => !d.blank);
+                return rowTotals ? numberOf(rowTotals[g.rowIndex]) : canAdd && drawn.length ? drawn.reduce((sum, d) => sum + d.value, 0) : null;
+            });
+        /** 全体の値を頼んでいないとき：どのカテゴリでも、系列の値を足すと系列をまとめた値になるか */
+        const rowsAdd = () =>
+            !!categoryTotals?.every((total, i) => {
+                const drawn = categoryGroups[i].points.filter((d) => !d.blank);
+                const size = drawn.reduce((sum, d) => sum + Math.abs(d.value), 0);
+                return sameAmount(drawn.reduce((sum, d) => sum + d.value, 0), total ?? 0, size);
+            });
+        const sharedUnit = !percentMeasure && (!!labelUnitDef || percent || !isLogScaleActive);
+        // 100% 積み上げの軸には値の単位が無い。値ごとに単位を変えると「1.02千」と「520」が並ぶので、表では 1 つに決めて語を付ける
+        const ownUnitOf = (values: Array<number | null | undefined>) =>
+            labelUnitDef ?? (percent && !percentMeasure ? resolveUnit("auto", maxOf(values.map((v) => Math.abs(v ?? 0))), unitNotation, labelPrecision) : null);
+        const shownValues = () =>
+            totalsOnly
+                ? [totalValue, ...barWholes.map((whole) => whole?.value)]
+                : [...(categoryTotals ?? []), ...categoryGroups.flatMap((g) => g.points.map((d) => (d.blank ? null : d.value)))];
+        const shown = shownValues();
+        const ownUnit = ownUnitOf(shown);
+        const digits = labelPrecision !== "auto" || !sharedUnit ? null : given ?? tableDigitsOf(shown, (ownUnit ?? unitDef).divisor);
+        const barTextWith = (s: number, v: number, fixed: number | null, unit: ReturnType<typeof ownUnitOf>) => {
+            const places = fixed === null ? labelPrecision : String(fixed);
+            return unit ? formatSigned(v, unit.divisor, places, slotLabelSigns[s], unit.unitWord, slotGroupings[s]) : formatted(v, places, slotLabelSigns[s], slotGroupings[s]).dataLabelText;
+        };
+        const barText = (s: number, v: number) => barTextWith(s, v, digits, ownUnit);
+        const barWriter = (s: number, values: Array<number | null>) => {
+            const unit = ownUnitOf(values);
+            const fixed = digits === null ? null : tableDigitsOf(values, (unit ?? unitDef).divisor);
+            return (v: number) => barTextWith(s, v, fixed, unit);
+        };
+        const bars = barWholes.map((whole, s) => wholeOf(whole?.value, (v) => barText(s, v)));
+        return {
+            digits,
+            withDigits: (next) => legendTableValues(next),
+            bars,
+            barText,
+            lines: lineWholes,
+            // ビジュアルが計算した線（パレートの累積比）は「折れ線の値」の後ろにあり、軸と同じ割合で書く
+            lineText: (j, v) => (lineWriters[j] ? lineWriters[j](v) : formatPercent(v, "1", 1)),
+            total: summable ? wholeOf(totalValue, (v) => barText(0, v)) : null,
+            categoryTotals: categoryTotals?.map((value) => wholeOf(value, (v) => barText(0, v))) ?? null,
+            summable: !cumulativeEnabled && known && barWholes.every((whole) => whole!.additive) && (!summable || partsMakeTotal),
+            levelWhole: (s, index, depth) => {
+                const row = categoryGroups[index].rowIndex;
+                if (s !== null) return levelWholeOf(slots[s].column)?.(row, depth);
+                if (legendSource) return grandLevelWholeOf(categorical, measureKey)?.(row, depth);
+                const parts = slots.map((slot) => levelWholeOf(slot.column)?.(row, depth));
+                return parts.some((part) => part === undefined) ? undefined : parts.reduce<number>((sum, part) => sum + (part ?? 0), 0);
+            },
+            lineLevelWhole: (j, index, depth) => lineDefs[j]?.levelWhole?.(categoryGroups[index].rowIndex, depth),
+            lineSums: lineDefs.map((def) => (cumulativeEnabled ? undefined : lineSumOf(def))),
+            barWriter,
+            lineWriter: (j, values) => (lineDefs[j] ? lineTextOf(lineDefs[j], lineOnSecondary[j], values) : (v) => formatPercent(v, "1", 1)),
+            additive: known ? barWholes.every((whole) => whole!.additive) && (!summable || partsMakeTotal) : rowsAdd(),
+            shareable: summable && partsMakeTotal && (totalValue ?? 0) > 0 && !barWholes.some((whole) => whole!.negative),
+        };
+    };
+    /** 線の、カテゴリをまとめた値の作り方。全部のカテゴリをまとめて Power BI の全体の値にならなければ undefined */
+    const lineSumOf = (def: LineDef): ((indexes: number[]) => number | null) | undefined => {
+        if (def.whole === null || def.whole === undefined) return undefined;
+        const added = (values: Array<number | null>, indexes: number[]): number | null => {
+            const numbers = indexes.map((i) => values[categoryGroups[i].rowIndex]).filter((v): v is number => typeof v === "number");
+            return numbers.length ? numbers.reduce((a, b) => a + b, 0) : null;
+        };
+        const sumOf = (indexes: number[]): number | null => {
+            if (!def.ratio) return added(def.values, indexes);
+            const [numerator, denominator] = [added(def.ratio.numerators, indexes), added(def.ratio.denominators, indexes)];
+            return numerator === null || !denominator ? null : numerator / denominator;
+        };
+        const every = categoryGroups.map((_, i) => i);
+        const size = def.ratio ? 0 : def.values.reduce<number>((a, b) => a + Math.abs(b ?? 0), 0);
+        const whole = sumOf(every);
+        return whole !== null && sameAmount(whole, def.whole, size) ? sumOf : undefined;
+    };
+    /** 元の行ごとに、系列の値を足すと列の小計になるか（行の総計が届いていないときの見分け） */
+    const sameByRow = (): boolean => {
+        const key = slots[0].column.source?.queryName ?? slots[0].column.source?.displayName ?? "";
+        const wholes = wholeMeasureValuesOf(originalDataView?.categorical, key);
+        const columns = (originalDataView?.categorical?.values ?? []).filter((c) => isMeasure(c) && (c.source.queryName ?? c.source.displayName) === key);
+        return !!wholes?.every((whole, i) => {
+            const cells = columns.map((c) => numberOf(c.values[i]) ?? 0);
+            return sameAmount(cells.reduce((a, b) => a + b, 0), numberOf(whole) ?? 0, cells.reduce((a, b) => a + Math.abs(b), 0));
+        });
+    };
 
     // --- X 軸の定数線 ---------------------------------------------------
     // 「X 軸の定数線」の欄のメジャーは、カテゴリ（行）ごとに Power BI が計算して返す。空白でない値を返したカテゴリに線を引く。
@@ -4408,6 +4670,8 @@ function* buildSteps(
         gridlines: gridlinesSettings,
         legend: legendInfo,
         legendEntries,
+        // 系列が 1 本で凡例を出さないときも持つ（比較レイヤーを合わせると、レイヤーが凡例の項目になる）
+        ...((lg.show.value ?? true) && legendForm !== LEGEND_FORMS.standard ? { legendTables: [legendTableValues()] } : {}),
         totalLabels: totalLabelsSettings,
         plotArea: (host.colorPalette as powerbi.extensibility.ISandboxExtendedColorPalette | undefined)?.isHighContrast ? null : plotAreaFillOf(settings.plotArea),
         valueAxisRoom,
@@ -4525,6 +4789,20 @@ export const LINE_RATIO_WARNING_TITLE = "折れ線の率の分子と分母の数
 export const LINE_RATIO_WARNING =
     "「折れ線の率の分子」と「折れ線の率の分母」は同じ数だけ入れてください。入れた順に組にして割ります。組にならない分は描いていません。";
 
+/**
+ * 凡例の表で、値の小数の桁をそろえる桁数。いちばん大きい値が 3 桁読めるようにし（0.58 なら 3 桁、26.5 なら 1 桁）、1〜3 桁に収める。
+ * どの値も後ろの桁が 0 なら、その分は落とす
+ */
+export function tableDigitsOf(values: Array<number | null | undefined>, divisor: number): number {
+    const scaled = values.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).map((v) => Math.abs(v / divisor));
+    const largest = maxOf(scaled);
+    if (!(largest > 0)) return 0;
+    let digits = Math.max(1, Math.min(3, 2 - Math.floor(Math.log10(largest))));
+    const at = (v: number, d: number) => Math.round(v * 10 ** d) / 10 ** d;
+    while (digits > 0 && scaled.every((v) => Math.abs(at(v, digits) - at(v, digits - 1)) < 1e-9)) digits--;
+    return digits;
+}
+
 /** 折れ線 1 本の元。率の線は、系列をまたいで足した分子と分母を持つ（累計のとき、それぞれ累計してから割り直す） */
 interface LineDef {
     key: string;
@@ -4532,6 +4810,10 @@ interface LineDef {
     format: string;
     objects: DataViewObjects | undefined;
     values: Array<number | null>;
+    /** カテゴリをまとめた全体の値（凡例の表）。届いていなければ undefined */
+    whole?: number | null;
+    /** 上の階層の値でまとめた値（Power BI の小計。率の線は分子と分母の小計から割る）。行と段ごと */
+    levelWhole?: LevelWhole;
     ratio?: { numerators: Array<number | null>; denominators: Array<number | null> };
     /** ほかのビジュアルで選ばれたときの該当分（ハイライト）。列にハイライトが無ければ持たない。率の線は分子と分母の該当分も持つ */
     highlights?: Array<number | null>;

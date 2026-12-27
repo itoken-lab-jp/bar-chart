@@ -57,16 +57,9 @@ export function layoutLegend(spec: {
     /** 上下に置いたときに並べる行の数（省略すると 1）。左右に置いたときは効かない */
     rows?: number;
 }): LegendLayout | null {
-    const markerRadius = legendMarkerRadius(spec.font.size);
-    const glyphWidthOf = (entry: LegendEntry) =>
-        entry.kind === "layer"
-            ? layerGlyphWidth(markerRadius, spec.horizontal)
-            : entry.kind === "line" && entry.inkWidth !== undefined
-              ? entry.inkWidth
-              : entry.kind === "line" && !spec.horizontal ? legendLineGlyphWidth(spec.font.size) : markerRadius * 2;
     const layout = layoutLegendBox({
         ...spec,
-        entries: spec.entries.map((entry) => ({ name: entry.name, glyphWidth: glyphWidthOf(entry), group: entry.group })),
+        entries: spec.entries.map((entry) => ({ name: entry.name, glyphWidth: legendGlyphWidth(entry, spec.font.size, spec.horizontal), group: entry.group })),
     });
     return layout && { ...layout, items: layout.items.map((item) => ({ ...item, color: spec.entries[item.index].color })) };
 }
@@ -79,4 +72,12 @@ export const LAYER_GLYPH_THICKNESS = 1;
 export const LAYER_GLYPH_LENGTH = 2.6;
 export function layerGlyphWidth(markerRadius: number, horizontal = false): number {
     return markerRadius * (horizontal ? LAYER_GLYPH_LENGTH : LAYER_GLYPH_THICKNESS);
+}
+
+/** 凡例の項目の印の幅。折れ線は見える幅（inkWidth）、無ければ決まった幅 */
+export function legendGlyphWidth(entry: LegendEntry, fontPx: number, horizontal = false): number {
+    const markerRadius = legendMarkerRadius(fontPx);
+    if (entry.kind === "layer") return layerGlyphWidth(markerRadius, horizontal);
+    if (entry.kind !== "line") return markerRadius * 2;
+    return entry.inkWidth ?? (horizontal ? markerRadius * 2 : legendLineGlyphWidth(fontPx));
 }

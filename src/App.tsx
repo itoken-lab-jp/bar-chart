@@ -6,13 +6,16 @@ import IViewport = powerbi.IViewport;
 import ISelectionId = powerbi.visuals.ISelectionId;
 
 import { ViewModel, DataPoint, CategoryGroup, LineSeriesInfo, LegendItemInfo, DataLabelsSettings, ParetoRank, StackTotals, Tick } from "./viewModel";
-import { VisualFormattingSettingsModel, STEP_WIDTHS, LEVEL_ROW_PADDINGS, LINE_BLANKS } from "./settings";
+import { VisualFormattingSettingsModel, LEGEND_FORMS, STEP_WIDTHS, LEVEL_ROW_PADDINGS, LINE_BLANKS } from "./settings";
 import { placeLabel, placeBarLabel, measureTextWidth, digitEdgesOf, LABEL_PADDING, FontSpec } from "./unitUtils";
 import { DataLabelLine, labelLinesOf, totalLabelRiseOf, totalLabelSpotsOf, TOTAL_LABEL_ASCENT, TOTAL_LABEL_GAP } from "./labelLines";
 import { RangeDrag, type RangeMode } from "./rangeDrag";
 import { continuousBand, continuousTicks, positionOf } from "./continuousAxis";
 import { clusterLayout, spanOf, levelRunsOf, layerLayout, layerOpacity, categoryGridBreaks, gridLevelOf, pickedLayersOf, shownLayersOf, labelLayersOf } from "./layout";
-import { layoutLegend, LegendLayout, LegendItemBox, LAYER_GLYPH_THICKNESS, LAYER_GLYPH_LENGTH } from "./legend";
+import { layoutLegend, legendGlyphWidth, LegendLayout, LegendItemBox, LAYER_GLYPH_THICKNESS, LAYER_GLYPH_LENGTH } from "./legend";
+import { ALL_LAYERS, DEFAULT_SORT, itemColumnsLayoutOf, itemRowsLayoutOf, legendTableOf, linesOf, nextSort, periodRowsLayoutOf, TABLE_GAP, TableLine, tableMetricsOf, TableSort, totalsLayoutOf } from "./legendTable";
+import { ItemColumnsTable, ItemGeometry, ItemRowsTable, TableContext, TABLE_SCROLL_CLASS, TotalsTable } from "./LegendTableView";
+import { periodColumnsOf, summaryColumnsOf } from "./periodTable";
 import { linePath, areaPath, markerPath, XY } from "./linePath";
 import {
     placeSeriesLabels,
@@ -30,6 +33,7 @@ import { createLabelBoxes, haloOutsetOf, hitBoxOf, inkBoxOf, keepUnoverlapped, L
 import { recommendedTickCount, fitTicks as fitTicksBy, endMarginOf, rowTicks, nextColumnTry, ColumnTry } from "./shared/ticks";
 import { valueTickTarget } from "./axisLength";
 import { gridCutout, useGridMaskId } from "./shared/gridCutout";
+import { cutBehind } from "./shared/cutBehind";
 import { gridLineStroke, lineStrokeOf } from "./shared/gridlines";
 
 export { gridLineStroke, lineStrokeOf };
@@ -37,7 +41,7 @@ import { DARK_TEXT, autoLabelColor, blend, contrastingText, sameColor } from "./
 import { HighContrastColors } from "./shared/highContrast";
 import { selectKeyProps, selectKeyDown } from "./shared/keyboard";
 import { LegendArrowButton } from "./shared/LegendArrowButton";
-import { legendBaselineOf } from "./shared/legend";
+import { legendBaselineOf, legendMarkerRadius } from "./shared/legend";
 import { valueEndBarPath } from "./shared/barShape";
 import { placeReferenceLabels, referenceLabelSvgStyle, referenceLineSvgStyle, referenceShadeSvgStyle } from "./shared/referenceLine";
 import { haloStyle } from "./shared/halo";
@@ -296,6 +300,8 @@ export interface AppProps {
     visibleLayers?: number[];
     /** 凡例の比較レイヤーを押した。描くレイヤーを決めるのは visual.ts */
     onSelectLayer?: (layer: number, multiSelect: boolean) => void;
+    /** 凡例の表の行と列を全部出す（画像にするときの描き直し）。画面で見ている並びを渡す */
+    wholeTable?: TableSort;
     /**
      * 描いた値の軸の長さ (px)。縦棒は描く範囲の高さ、横棒は幅（値の軸にラベルの余白を取るときと、長さで範囲を丸めるときだけ。
      * valueAxisLengthToReport）。visual.ts は、組み立てに使った長さ・本数と比べて組み直すかを決め（needsAxisRebuild）、組み直すときは
@@ -396,10 +402,27 @@ function linePointPicked(p: LineSeriesInfo["points"][number], picked: Picked): b
 /** 閲覧者向けの累計の切り替えボタンの行の高さ (px)。出すときだけグラフの上に取る */
 const TOOLBAR_HEIGHT = 28;
 
+/** 凡例の表の行にマウスを乗せたときの、ほかの系列の濃さ */
+const HOVER_DIM = 0.3;
+
 const NO_SELECTION: ISelectionId[] = [];
 const NO_LAYERS: number[] = [];
-/** 項目が多いときにスクロールする箱（縦棒は横に、横棒は縦に） */
-const SCROLLERS = ".unit-bar-scroll, .unit-bar-vscroll";
+/** スクロールする箱：項目が多いときのグラフ（縦棒は横に、横棒は縦に）と、凡例の表 */
+const SCROLLERS = `.unit-bar-scroll, .unit-bar-vscroll, .${TABLE_SCROLL_CLASS}`;
+
+/** 箱が隠している分の、向きごとのいちばん大きいもの（同じ向きに 2 つ隠れていれば、長いほうが入る大きさで両方入る） */
+function hiddenIn(root: HTMLElement): { width: number; height: number } {
+    const hidden = Array.from(root.querySelectorAll(SCROLLERS)).map((box) => hiddenOf(box));
+    return { width: Math.max(0, maxOf(hidden.map((h) => h.width))), height: Math.max(0, maxOf(hidden.map((h) => h.height))) };
+}
+
+/** 凡例の表の行の系列のほかを薄くする規則。id はグラフの領域の data-table（画像にするときに中へ描き直すグラフには当てない） */
+function hoverRuleOf(line: TableLine, id: string, layered: boolean): string {
+    if (!line.entry) return "";
+    const { kind, index } = line.entry;
+    const same = kind === "line" ? `[data-line="${index}"]` : kind === "layer" ? `[data-layer="${index}"]` : `[data-series="${index}"]${layered && line.layer !== ALL_LAYERS ? `[data-layer="${line.layer}"]` : ""}`;
+    return `[data-table="${id}"] :is(.bar-item, .line-series, .line-areas):not(${same}) { opacity: ${HOVER_DIM}; }`;
+}
 
 export const App: React.FC<AppProps> = (props) => {
     const {
@@ -426,6 +449,7 @@ export const App: React.FC<AppProps> = (props) => {
         visibleLayers = NO_LAYERS,
         onSelectLayer,
         onValueAxisLength,
+        wholeTable,
     } = props;
     // 凡例が入りきらないときに出しているページ。凡例の項目が変わったら最初のページに戻す
     // （描いたあとで戻すと、前のページで 1 回描いてしまうので、項目の並びと一緒に持って描くときに比べる）
@@ -433,6 +457,11 @@ export const App: React.FC<AppProps> = (props) => {
     const [legendPageState, setLegendPageState] = React.useState({ key: legendKey, page: 0 });
     const legendPage = legendPageState.key === legendKey ? legendPageState.page : 0;
     const setLegendPage = (page: number) => setLegendPageState({ key: legendKey, page });
+    // 凡例の表（書式の「形式」が標準のときは null）。値の文字を作り直さないよう、データが同じあいだは持っておく
+    const tableModel = React.useMemo(() => legendTableOf(viewModel), [viewModel]);
+    const [tableSort, setTableSort] = React.useState<TableSort>(wholeTable ?? DEFAULT_SORT);
+    /** 表の行にマウスを乗せたとき、ほかの系列を薄くする規則を書く所（グラフを描き直さずに変える） */
+    const hoverStyleRef = React.useRef<HTMLStyleElement>(null);
     // 描画で決まった値の軸の長さ（縦棒は高さ、横棒は幅。valueAxisLengthToReport）。描いたあとに visual.ts へ知らせる（余白も長さでの丸めも無いとき・空のときは 0）
     const valueAxisLengthRef = React.useRef(0);
     valueAxisLengthRef.current = 0;
@@ -501,6 +530,17 @@ export const App: React.FC<AppProps> = (props) => {
         order: [viewModel.seriesPositions[s] ?? s, i, layer],
         stack: stackOf(i, layer),
     });
+    /** 重ねたレイヤーの奥を薄く描くか */
+    const backsFaded = layered && !viewModel.measureGroups && shownLayers.length > 1 && viewModel.compare.backOpacity < 1;
+    /**
+     * ほかのビジュアルで比較の値を 1 つだけ選んだとき（該当するレイヤーが 1 枚だけのとき）の、そのレイヤー。薄くせずに描く。
+     * 薄いままだと、該当しない手前の棒を薄くした色と見分けられない
+     */
+    const highlightedLayer = ((): number | null => {
+        if (!backsFaded || !viewModel.hasHighlights) return null;
+        const hit = shownLayers.filter((l) => viewModel.categoryGroups.some((g) => layerPointsOf(g, l).some((d) => d.highlight !== null)));
+        return hit.length === 1 ? hit[0] : null;
+    })();
     /** 系列の棒 1 本ぶんの幅に、描くレイヤーを並べる。キーはレイヤーの番号 */
     const layerDrawsFor = (slotWidth: number): Map<number, LayerDraw> => {
         // メジャーごとに並べるときは、集合の系列と同じく「系列間のスペース」を空けて並べる（最初のメジャーが左。横棒は上）
@@ -513,7 +553,8 @@ export const App: React.FC<AppProps> = (props) => {
                 {
                     width: lay.width,
                     offset: lay.offsets[k],
-                    opacity: layerFilterOn || viewModel.measureGroups ? 1 : layerOpacity(l, layerCount, viewModel.compare.backOpacity),
+                    // 凡例で 1 枚だけ選んだら薄くしない。2 枚以上なら、見分けられるように選ぶ前（凡例の印）と同じ濃さのまま
+                    opacity: !backsFaded || l === highlightedLayer ? 1 : layerOpacity(l, layerCount, viewModel.compare.backOpacity),
                     outline: layered && viewModel.compare.outline,
                     // メジャーごとに並べたときは、どの棒にもデータ ラベルを出す（比較では手前の棒だけ）
                     label: labelLayers.includes(l),
@@ -526,8 +567,31 @@ export const App: React.FC<AppProps> = (props) => {
      * 奥のレイヤーを薄く描くときは、目盛線を棒の形で切り抜く（目盛線はいちばん後ろ。半透明の棒の下で透けて見えないように）。
      * mask は描いた棒のまとまり（id が `${gridMaskId}-bars`）を写す
      */
-    const gridMasked = (draws: Map<number, LayerDraw>) => layered && [...draws.values()].some((draw) => draw.opacity < 1);
-    const gridMaskAttr = (draws: Map<number, LayerDraw>) => (gridMasked(draws) ? `url(#${gridMaskId})` : undefined);
+    const gridMaskAttr = backsFaded ? `url(#${gridMaskId})` : undefined;
+
+    /** 描いた棒の形。キーは棒の key（奥のレイヤーを、手前の棒の形で切り抜くのに使う） */
+    const barPaths = new Map<string, string>();
+    /**
+     * 1 つのカテゴリの比較レイヤーの棒を、奥から手前へ重ねる。奥を薄く描くときは、奥のレイヤーを手前の棒の形で切り抜く
+     * （半透明の棒どうしが重なった所を濃くしない）。barsOfLayer はそのレイヤーの棒を描いて、key と一緒に返す
+     */
+    const stackLayers = (
+        category: number,
+        barsOfLayer: (l: number) => Array<{ key: string; node: React.ReactNode }>
+    ): React.ReactNode => {
+        return [...shownLayers].reverse().reduce<React.ReactNode>((behind, l) => {
+            const bars = barsOfLayer(l);
+            const paths = bars.map((b) => barPaths.get(b.key)).filter((d): d is string => d !== undefined);
+            // 同じレイヤーの棒は、「系列の重なり」をオンにしたとき以外は重ならないので、1 つの形にまとめて抜く
+            const shapes = viewModel.columns.overlap || !paths.length ? paths : [paths.join(" ")];
+            return (
+                <>
+                    {behind && backsFaded ? cutBehind(`${gridMaskId}-behind-${category}-${l}`, shapes, behind) : behind}
+                    {bars.map((b) => b.node)}
+                </>
+            );
+        }, null);
+    };
 
     /** l 枚目のレイヤーの積み上げの合計を持つカテゴリ（メジャーごとに並べたとき、合計ラベルをレイヤーごとに出す） */
     const withLayerTotals = (g: CategoryGroup, l: number): CategoryGroup => (l === 0 ? g : { ...g, totals: g.layerTotals?.[l - 1] ?? null });
@@ -545,15 +609,65 @@ export const App: React.FC<AppProps> = (props) => {
         horizontal: viewModel.orientation === "horizontal",
         fontPx: legendFontPx,
     });
+    /** 折れ線の印の、見える左右の端の幅。どこも見えない印と、線でない項目は undefined */
+    const legendInkWidthOf = (entry: LegendItemInfo): number | undefined => {
+        const ink = entry.kind === "line" ? legendLineGlyphOf(legendGlyphSpecOf(entry)).ink : null;
+        return ink ? ink.right - ink.left : undefined;
+    };
+    /**
+     * 凡例の表の置き方。ビジュアルが小さくて入らなければ null（標準の凡例に戻す）。
+     * 合計の表はグラフの右、項目ごとの表は縦棒なら下・横棒なら右
+     */
+    const table = (() => {
+        if (!lg.show || !tableModel) return null;
+        const legendFont: FontSpec = { family: lg.fontFamily, size: legendFontPx, bold: lg.bold, italic: lg.italic, underline: lg.underline };
+        const metrics = tableMetricsOf(
+            legendFont,
+            linesOf(tableModel).flatMap(({ entry }) =>
+                entry ? [legendGlyphWidth({ name: entry.name, color: entry.color, kind: entry.kind, inkWidth: legendInkWidthOf(entry) }, legendFontPx, horizontalBars)] : []
+            )
+        );
+        const place = { model: tableModel, metrics };
+        const count = viewModel.categoryGroups.length;
+        if (lg.form === LEGEND_FORMS.totals) {
+            const lines = linesOf(tableModel, tableSort);
+            const layout = totalsLayoutOf(tableModel, lines, lg.title, metrics, viewport.width, bodyHeight);
+            return layout && { ...place, kind: "totals" as const, lines, layout };
+        }
+        const lines = linesOf(tableModel);
+        if (horizontalBars) {
+            const layout = itemColumnsLayoutOf(tableModel, count, metrics, viewport.width, !!wholeTable);
+            return layout && { ...place, kind: "columns" as const, lines, layout };
+        }
+        const axis = viewModel.continuousAxis;
+        if (axis) {
+            // 描く範囲の幅はグラフを組むまで決まらないので、まとめの値の 1 列が、名前と軸の分を除いた半分の幅に入ることだけを先に見る
+            const layout = periodRowsLayoutOf(tableModel, lines, metrics, viewport.width, bodyHeight, !!wholeTable);
+            return layout && summaryColumnsOf(tableModel, axis, metrics, (viewport.width - layout.nameWidth) / 2) && { ...place, kind: "periods" as const, axis, lines, layout };
+        }
+        const layout = itemRowsLayoutOf(tableModel, lines, count, metrics, viewport.width, bodyHeight, !!wholeTable);
+        return layout && { ...place, kind: "rows" as const, lines, layout };
+    })();
+    /** 項目ごとの表が、棒の並びに求める広さ（縦棒は 1 項目の幅と左の余白、横棒は 1 項目の高さと上の余白） */
+    const tableNeed = {
+        category: table?.kind === "rows" ? table.layout.cellWidth : table?.kind === "columns" ? table.layout.cellHeight : 0,
+        names: table?.kind === "rows" || table?.kind === "periods" ? table.layout.nameWidth : 0,
+        head: table?.kind === "columns" ? table.layout.headHeight : 0,
+        foot: table?.kind === "columns" ? table.layout.footHeight : 0,
+    };
+    /** 左の余白に表の名前が入らないとき、グラフを右へずらす幅（renderChart が決める） */
+    let tableIndent = 0;
+    /** 描いた棒の並び。項目ごとの表の値をそろえる */
+    let itemGeometry: ItemGeometry | null = null;
+
     // 凡例（複数系列のときだけ）。グラフの外側に置き、その分だけグラフの領域を縮める
-    const legend: LegendLayout | null = lg.show
+    const legend: LegendLayout | null = lg.show && !table && !lg.tableOnly
         ? layoutLegend({
             // 比較レイヤーは系列・折れ線と別のまとまりにして、見出し「比較」を付ける
             // 折れ線の印は、描いた印（線の模様と端の形・マーカー）の見える左右の端の幅を渡す（前の名前と次の名前を、見える端から離す）。
             // どこも見えない印は決まった幅のまま
             entries: viewModel.legendEntries.map((e) => {
-                const ink = e.kind === "line" ? legendLineGlyphOf(legendGlyphSpecOf(e)).ink : null;
-                return { name: e.name, color: e.color, kind: e.kind, group: e.kind === "layer" ? 1 : 0, inkWidth: ink ? ink.right - ink.left : undefined };
+                return { name: e.name, color: e.color, kind: e.kind, group: e.kind === "layer" ? 1 : 0, inkWidth: legendInkWidthOf(e) };
             }),
             title: lg.title,
             // 凡例のタイトルをオフにしたら、「比較」の見出しも出さない（見出しの代わりに間を広げる）
@@ -768,6 +882,9 @@ export const App: React.FC<AppProps> = (props) => {
      */
     const seenColorOf = (color: string, opacity: number) =>
         viewModel.highContrast || opacity >= 1 ? color : blend(color, viewModel.background ?? "#FFFFFF", 1 - opacity);
+
+    /** 凡例の表があるとき、棒に系列とレイヤーの番号を付ける（表の行にマウスを乗せたとき、ほかの棒を薄くする） */
+    const hoverMarksOf = (series: number, layer: number) => (table ? { "data-series": series, "data-layer": layer } : {});
 
     const isLinePicked = (lineIndex: number): boolean => linePickedBy(viewModel.lines[lineIndex], picked);
 
@@ -1003,7 +1120,7 @@ export const App: React.FC<AppProps> = (props) => {
             const baseline = valueOf(line.baselineRatio);
             const areaClipId = `${clipId}-area`;
             return (
-                <g key={`area-${j}`} className="line-areas" clipPath={`url(#${areaClipId})`}>
+                <g key={`area-${j}`} className="line-areas" {...(table ? { "data-line": j } : {})} clipPath={`url(#${areaClipId})`}>
                     {lineClip(areaClipId, valueOf, horizontal, stepBounds, 0)}
                     {runs.map((r, k) => (
                         <path
@@ -1022,7 +1139,7 @@ export const App: React.FC<AppProps> = (props) => {
         const pathClipId = `${clipId}-path`;
         const pathClip = `url(#${pathClipId})`;
         return (
-            <g key={`line-${j}`} className="line-series">
+            <g key={`line-${j}`} className="line-series" {...(table ? { "data-line": j } : {})}>
                 {lineClip(pathClipId, valueOf, horizontal, stepBounds, line.width / 2)}
                 {/* 線は「すべての系列に表示」「このシリーズに表示」がオンのときだけ（マーカーは別に出す） */}
                 {line.lineShow && (
@@ -1405,6 +1522,11 @@ export const App: React.FC<AppProps> = (props) => {
         const yColumnWidth = Math.max(tickWidthPx, columnBadgeText ? badgeWidthOf(columnBadgeText, yUnitFont) : 0);
         const y2ColumnWidth = Math.max(axis2TickWidth, axis2BadgeText ? badgeWidthOf(axis2BadgeText, y2UnitFont) : 0);
         const { left: marginLeft, right: marginRight } = marginsOf(yColumnWidth, y2ColumnWidth);
+        // 下の表の名前が左の余白に入らなければ、グラフ全体を右へずらして、値の軸と描く範囲のあいだを空けない
+        if (tableIndent === 0 && marginLeft < tableNeed.names) {
+            tableIndent = Math.ceil(tableNeed.names - marginLeft);
+            return renderChart(width - tableIndent, height);
+        }
         // 見えている描く範囲の幅（横にスクロールするときは、スクロールする中身の幅 plotWidth より狭い）
         const viewWidth = Math.max(10, width - marginLeft - marginRight);
         // 描く範囲の上の端は、標準の集合縦棒と同じくビューの上の端から PLOT_TOP（2026-10-20 の Desktop で、ラベルの無い標準は、上の余白を
@@ -1492,10 +1614,19 @@ export const App: React.FC<AppProps> = (props) => {
         const count = groups.length;
         const minCatWidth = Math.max(0, catAxis.minCategoryWidth || 0);
         // minCategoryWidth が設定されていて、count * minCategoryWidth が viewWidth を上回る場合に横スクロール発動
-        const neededWidth = minCatWidth > 0 ? Math.ceil(count * minCatWidth) : 0;
+        const padRatio = Math.max(0, Math.min(0.5, columnsSettings.categorySpacing / 100));
+        // 外側のパディング: 最初の棒の前と最後の棒の後ろの余白。カテゴリ 1 つ分の幅
+        // (step = 棒 + カテゴリ間のスペース) に対する比。「自動」はカテゴリ間のスペースの半分で、
+        // 各カテゴリの枠の中央に棒を置く 1.3.1.0 までの配置と同じになる
+        const outerRatio = columnsSettings.outerPadding === null
+            ? padRatio / 2
+            : Math.max(0, Math.min(1, columnsSettings.outerPadding / 100));
+        const slots = (count || 1) - padRatio + 2 * outerRatio;
+        // 下に項目ごとの表を置くときは、値が隣と重ならない幅も取る
+        const neededWidth = Math.ceil(Math.max(count * minCatWidth, slots * tableNeed.category));
         // X 軸の種類が「連続」なら、値の間隔どおりに置く（スクロールしない。名前の代わりに目盛りを出す）
         const continuous = viewModel.continuousAxis;
-        const scrolls = !continuous && minCatWidth > 0 && neededWidth > viewWidth + 1;
+        const scrolls = !continuous && neededWidth > viewWidth + 1;
         const SCROLLBAR_HEIGHT = scrolls ? 12 : 0;
 
         // X軸タイトル高さ (タイトル領域は高さ最大値の判定外で独立確保し、重なりを防止)。
@@ -1526,14 +1657,6 @@ export const App: React.FC<AppProps> = (props) => {
 
         // 項目を並べる幅（スクロールするときは中身の幅）。スクロールするときは、下の leadIn の分だけ中身を前へ延ばす
         const baseWidth = scrolls ? neededWidth : viewWidth;
-        const padRatio = Math.max(0, Math.min(0.5, columnsSettings.categorySpacing / 100));
-        // 外側のパディング: 最初の棒の前と最後の棒の後ろの余白。カテゴリ 1 つ分の幅
-        // (step = 棒 + カテゴリ間のスペース) に対する比。「自動」はカテゴリ間のスペースの半分で、
-        // 各カテゴリの枠の中央に棒を置く 1.3.1.0 までの配置と同じになる
-        const outerRatio = columnsSettings.outerPadding === null
-            ? padRatio / 2
-            : Math.max(0, Math.min(1, columnsSettings.outerPadding / 100));
-        const slots = (count || 1) - padRatio + 2 * outerRatio;
         // 斜めの名前は棒の中心から左下へ伸びるので、左の端で「…」に省かれないよう、はみ出す分だけ棒の並びの前を空ける
         // （縦に立てるときは空けない）
         const leadIn = (() => {
@@ -1558,7 +1681,7 @@ export const App: React.FC<AppProps> = (props) => {
             );
             // 余白を足しても、帯がカテゴリの最小幅と「斜めのまま」の幅（文字の 1.45 倍）を下回らない所で止める
             // （下回ると最小幅を割る・縦に立つのに余白だけ残る）。極端に長い名前は、ビジュアルの幅の 30% までで省く
-            const keepStep = Math.max(minCatWidth, catFontSizePx * 1.45);
+            const keepStep = Math.max(minCatWidth, tableNeed.category, catFontSizePx * 1.45);
             return Math.max(0, Math.min(need, baseWidth * 0.3, baseWidth - keepStep * slots));
         })();
         const plotWidth = scrolls ? baseWidth + leadIn : baseWidth;
@@ -1732,6 +1855,7 @@ export const App: React.FC<AppProps> = (props) => {
         // 描く目盛りの数字の幅が、この回の列の幅と違えば、その幅で組み直す（落ち着けばこの回のまま描く）
         const nextColumns = nextColumnTry(columnTry, [tickWidthPx, axis2TickWidth], drawnColumnsOf({ valueTicks, axis2Ticks }));
         if (nextColumns) return renderChart(width, height, nextColumns);
+        itemGeometry = { start: tableIndent + marginLeft, view: viewWidth, content: plotWidth, centerOf, step, count };
 
         // 横グリッド線 (Y軸目盛線) の線種と透過性
         const hStroke = gridLineStroke(gridlines.horizontalStyle, gridlines.horizontalWidth, gridlines.horizontalScaleWithWidth, { dashArray: gridlines.horizontalDashArray, dashCap: gridlines.horizontalDashCap });
@@ -1836,6 +1960,7 @@ export const App: React.FC<AppProps> = (props) => {
             // 範囲反転時の角丸向き（通常: 正なら上、負なら下。反転時: 正なら下、負なら上）
             const roundAtTop = valAxis.invertRange ? !isPositive : isPositive;
             const barPath = barPathOf(barLeft, barTop, bw, barH, r, roundAtTop);
+            if (layer) barPaths.set(key, barPath);
 
             // ハイライト（他のビジュアルでの選択）: 標準と同じく棒全体を薄く描き、該当分の高さを
             // 通常の濃さで重ねる。全部が該当する棒はそのまま、該当しない (null) 棒は薄いだけ
@@ -1995,6 +2120,7 @@ export const App: React.FC<AppProps> = (props) => {
                 <g
                     key={key}
                     className="bar-item"
+                    {...hoverMarksOf(d.seriesIndex, labelSpot.order[2])}
                     onClick={(e) => {
                         e.stopPropagation();
                         if (d.selectionIds) onSelectMany?.(d.selectionIds, e.ctrlKey || e.metaKey);
@@ -2341,7 +2467,7 @@ export const App: React.FC<AppProps> = (props) => {
         // プロット内容の描画。xOffset はプロット左端の x
         // （非スクロール時は marginLeft。スクロール時はプロット幅だけのスクロール領域に描くので 0）
         const renderPlot = (xOffset: number) => {
-            const gridMask = gridMaskAttr(layerDraws);
+            const gridMask = gridMaskAttr;
             return (
                 <>
                     {plotAreaRectOf(viewModel.plotArea, xOffset, marginTop, plotWidth, plotHeight)}
@@ -2413,11 +2539,13 @@ export const App: React.FC<AppProps> = (props) => {
                                 <g key={`cat-${i}`} className="category-group">
                                     {layered
                                         ? // 奥のレイヤーから描き、手前のレイヤーを上に重ねる
-                                          [...shownLayers].reverse().flatMap((l) => {
+                                          stackLayers(i, (l) => {
                                               const draw = layerDraws.get(l)!;
-                                              return drawOrder(layerPointsOf(g, l)).map(([d, s]) =>
-                                                  renderBar(d, cx + (stacked ? 0 : cluster.offsets[viewModel.seriesPositions[s] ?? s] ?? 0) + draw.offset, xOffset, `${i}-${s}-${l}`, dataLabelSpotOf(s, i, l), draw)
-                                              );
+                                              return drawOrder(layerPointsOf(g, l)).map(([d, s]) => {
+                                                  const key = `${i}-${s}-${l}`;
+                                                  const center = cx + (stacked ? 0 : cluster.offsets[viewModel.seriesPositions[s] ?? s] ?? 0) + draw.offset;
+                                                  return { key, node: renderBar(d, center, xOffset, key, dataLabelSpotOf(s, i, l), draw) };
+                                              });
                                           })
                                         : drawOrder(g.points).map(([d, s]) => renderBar(d, cx + (stacked ? 0 : cluster.offsets[viewModel.seriesPositions[s] ?? s] ?? 0), xOffset, `${i}-${s}`, dataLabelSpotOf(s, i, 0)))}
                                     {outlineOnly && !layered && renderStackOutline(g, cx)}
@@ -3027,18 +3155,28 @@ export const App: React.FC<AppProps> = (props) => {
         const drillExtra = drillRowFontPx + 6 - (badgeRowFontPx ? badgeRowFontPx + 6 : 0);
         const drillPathOn = Boolean(fittedDrillPath(drillMaxWidth)) && drillExtra <= height * 0.12;
         const topRowFontPx = drillPathOn ? drillRowFontPx : badgeRowFontPx;
-        const marginTop = 10 + (valueAtTop ? axisBlockHeight : 0) + (axis2AtTop ? axis2BlockHeight : 0) + (topRowFontPx ? topRowFontPx + 6 : 0);
-        const marginBottom = valueAtTop
-            ? axis2TicksAtBottom
-                ? axis2BottomRow
-                : 6 + axis2BlockHeight
-            : ((hasValTitle && !badgeInAxis) || ticksAtBottom ? 0 : 6) + axisBlockBelow;
+        // 右に項目ごとの表を置くときは、表の見出しの行も入れる
+        const marginTop = Math.max(tableNeed.head, 10 + (valueAtTop ? axisBlockHeight : 0) + (axis2AtTop ? axis2BlockHeight : 0) + (topRowFontPx ? topRowFontPx + 6 : 0));
+        const marginBottom = Math.max(
+            tableNeed.foot,
+            valueAtTop
+                ? axis2TicksAtBottom
+                    ? axis2BottomRow
+                    : 6 + axis2BlockHeight
+                : ((hasValTitle && !badgeInAxis) || ticksAtBottom ? 0 : 6) + axisBlockBelow
+        );
         const viewHeight = Math.max(10, height - marginTop - marginBottom);
 
         // 「最小カテゴリの高さ」を下回るなら縦にスクロールする（高さだけで決まるので、名前の欄の幅より先に決める）
         const minCatHeight = Math.max(0, catAxis.minCategoryWidth || 0);
-        const neededHeight = minCatHeight > 0 ? Math.ceil(count * minCatHeight) : 0;
-        const scrolls = minCatHeight > 0 && neededHeight > viewHeight + 1;
+        const padRatio = Math.max(0, Math.min(0.5, columnsSettings.categorySpacing / 100));
+        const outerRatio = columnsSettings.outerPadding === null
+            ? padRatio / 2
+            : Math.max(0, Math.min(1, columnsSettings.outerPadding / 100));
+        const slots = (count || 1) - padRatio + 2 * outerRatio;
+        // 右に項目ごとの表を置くときは、値が隣の行と重ならない高さも取る
+        const neededHeight = Math.ceil(Math.max(count * minCatHeight, slots * tableNeed.category));
+        const scrolls = neededHeight > viewHeight + 1;
         const SCROLLBAR_WIDTH = scrolls ? 12 : 0;
 
         // 名前の欄（名前・ランクの帯・上のレベルの列）に使える幅。上限を大きくしても、描く範囲に幅の 4 分の 1 は残す（縦向きと同じ）。
@@ -3125,13 +3263,10 @@ export const App: React.FC<AppProps> = (props) => {
         const { valueTicks, axis2Ticks } = ticksAt(plotWidth);
         valueAxisLengthRef.current = valueAxisLengthToReport(viewModel, plotWidth);
 
-        const padRatio = Math.max(0, Math.min(0.5, columnsSettings.categorySpacing / 100));
-        const outerRatio = columnsSettings.outerPadding === null
-            ? padRatio / 2
-            : Math.max(0, Math.min(1, columnsSettings.outerPadding / 100));
-        const step = plotHeight / ((count || 1) - padRatio + 2 * outerRatio);
+        const step = plotHeight / slots;
         /** i 番目のカテゴリの中心 (プロット上端からの y) */
         const centerOf = (i: number) => step * (outerRatio + (1 - padRatio) / 2 + i);
+        itemGeometry = { start: marginTop, view: viewHeight, content: plotHeight, centerOf, step, count };
         const cluster = clusterLayout(
             step * (1 - padRatio),
             stacked ? 1 : viewModel.series.length,
@@ -3238,6 +3373,7 @@ export const App: React.FC<AppProps> = (props) => {
             const rightward = (d.value >= 0) !== valAxis.invertRange;
             const r = d.outermost ? Math.max(0, Math.min(columnsSettings.cornerRadius, th / 2, w)) : 0;
             const barPath = hBarPathOf(left, top, w, th, r, rightward);
+            if (layer) barPaths.set(key, barPath);
 
             const fullyHighlighted =
                 d.highlight !== null && Math.abs(d.highlight - d.value) <= Math.abs(d.value) * 1e-9;
@@ -3382,6 +3518,7 @@ export const App: React.FC<AppProps> = (props) => {
                 <g
                     key={key}
                     className="bar-item"
+                    {...hoverMarksOf(d.seriesIndex, labelSpot.order[2])}
                     onClick={(e) => {
                         e.stopPropagation();
                         if (d.selectionIds) onSelectMany?.(d.selectionIds, e.ctrlKey || e.metaKey);
@@ -3573,7 +3710,7 @@ export const App: React.FC<AppProps> = (props) => {
         };
 
         /** プロット（グリッド線・棒・ラベル・カテゴリ名）。xOffset・yOffset はプロットの左上、labelRightX はカテゴリ名の右端 */
-        const hGridMask = gridMaskAttr(layerDrawsX);
+        const hGridMask = gridMaskAttr;
         const renderHPlot = (xOffset: number, yOffset: number, labelRightX: number) => (
             <>
                 {plotAreaRectOf(viewModel.plotArea, xOffset, yOffset, plotWidth, plotHeight)}
@@ -3650,11 +3787,13 @@ export const App: React.FC<AppProps> = (props) => {
                         return (
                             <g key={`cat-${i}`} className="category-group">
                                 {layered
-                                    ? [...shownLayers].reverse().flatMap((l) => {
+                                    ? stackLayers(i, (l) => {
                                           const draw = layerDrawsX.get(l)!;
-                                          return drawOrder(layerPointsOf(g, l)).map(([d, s]) =>
-                                              renderHBar(d, cy + (stacked ? 0 : cluster.offsets[viewModel.seriesPositions[s] ?? s] ?? 0) + draw.offset, `${i}-${s}-${l}`, xOffset, yOffset, dataLabelSpotOf(s, i, l), draw)
-                                          );
+                                          return drawOrder(layerPointsOf(g, l)).map(([d, s]) => {
+                                              const key = `${i}-${s}-${l}`;
+                                              const center = cy + (stacked ? 0 : cluster.offsets[viewModel.seriesPositions[s] ?? s] ?? 0) + draw.offset;
+                                              return { key, node: renderHBar(d, center, key, xOffset, yOffset, dataLabelSpotOf(s, i, l), draw) };
+                                          });
                                       })
                                     : drawOrder(g.points).map(([d, s]) =>
                                           renderHBar(d, cy + (stacked ? 0 : cluster.offsets[viewModel.seriesPositions[s] ?? s] ?? 0), `${i}-${s}`, xOffset, yOffset, dataLabelSpotOf(s, i, 0))
@@ -4202,9 +4341,88 @@ export const App: React.FC<AppProps> = (props) => {
         });
     };
 
+    const anyPicked = selectedIds.length > 0 && !viewModel.hasHighlights;
+    /** 比較レイヤーは、凡例で選んだレイヤー以外を薄くする（通常の選択では薄くしない） */
+    const isEntryDimmed = (entry: LegendItemInfo | undefined): boolean =>
+        entry?.kind === "layer" ? layerFilterOn && !pickedLayers.includes(entry.index) : anyPicked && !isEntryPicked(entry);
+    const isEntrySelected = (entry: LegendItemInfo): boolean =>
+        entry.kind === "layer" ? !layerFilterOn || pickedLayers.includes(entry.index) : anyPicked && isEntryPicked(entry);
+    const selectLegendEntry = (entry: LegendItemInfo | undefined, multi: boolean) => {
+        if (entry?.kind === "layer") onSelectLayer?.(entry.index, multi);
+        else if (entry?.selectionId) onSelect(entry.selectionId, multi);
+    };
+    const renderLegendGlyph = (entry: LegendItemInfo | undefined, item: LegendItemBox, dimmed: boolean, r: number) =>
+        entry?.kind === "layer"
+            ? renderLegendLayerGlyph(entry, item, dimmed, r)
+            : entry?.kind === "line"
+              ? renderLegendLineGlyph(entry, item, dimmed)
+              : renderLegendBarGlyph(entry, item, dimmed, r);
+
+    /** 凡例の表。geometry は描いた棒の並び（項目ごとの表だけが使う） */
+    const renderTable = (placed: NonNullable<typeof table>, geometry: ItemGeometry | null) => {
+        // 系列ごとの選ばれているかは、棒を全部見て決めるので、行ごとに 1 回だけ調べる
+        const dimmedEntries = new Map<string, boolean>();
+        const dimmedOf = (entry: LegendItemInfo): boolean => {
+            const key = `${entry.kind}-${entry.index}`;
+            if (!dimmedEntries.has(key)) dimmedEntries.set(key, isEntryDimmed(entry));
+            return dimmedEntries.get(key)!;
+        };
+        const context: TableContext = {
+            id: gridMaskId,
+            metrics: placed.metrics,
+            color: lg.color,
+            highContrast: !!viewModel.highContrast,
+            interactive,
+            truncate: truncateText,
+            glyph: (line, x, y) => {
+                const entry = line.entry!;
+                const ink = legendInkWidthOf(entry);
+                const width = legendGlyphWidth({ name: entry.name, color: entry.color, kind: entry.kind, inkWidth: ink }, legendFontPx, horizontalBars);
+                // 比較レイヤーごとの系列の行は、そのレイヤーの棒と同じ濃さにする
+                const shown = entry.kind === "bar" && layered && line.layer !== ALL_LAYERS && !viewModel.measureGroups ? { ...entry, layerOpacity: layerOpacity(line.layer, layerCount, viewModel.compare.backOpacity) } : entry;
+                const dimmed = dimmedOf(entry) || (entry.kind === "bar" && line.layer !== ALL_LAYERS && layerFilterOn && !pickedLayers.includes(line.layer));
+                // 線の印と四角が混ざっても、印の列の真ん中にそろえる
+                const box = { x: x + (placed.metrics.glyphColumn - width) / 2, y, glyphWidth: width, color: entry.color } as LegendItemBox;
+                return renderLegendGlyph(shown, box, dimmed, legendMarkerRadius(legendFontPx));
+            },
+            selectable: ({ entry }) => !!entry && (entry.kind === "layer" ? !!onSelectLayer : !!entry.selectionId),
+            selected: ({ entry }) => !!entry && (entry.kind === "layer" ? isEntrySelected(entry) : anyPicked && !dimmedOf(entry)),
+            select: ({ entry }, multi) => selectLegendEntry(entry, multi),
+            clear: onClearSelection,
+            hover: (line) => {
+                if (hoverStyleRef.current) hoverStyleRef.current.textContent = line ? hoverRuleOf(line, gridMaskId, layered) : "";
+            },
+        };
+        const common = { context, model: placed.model, lines: placed.lines };
+        if (placed.kind === "totals")
+            return (
+                <TotalsTable
+                    {...common}
+                    layout={placed.layout}
+                    title={lg.title}
+                    sort={tableSort}
+                    onSort={(key) => setTableSort(nextSort(tableSort, key))}
+                    left={width - placed.layout.width}
+                    top={Math.min(10, Math.max(0, height - placed.layout.height))}
+                />
+            );
+        if (!geometry) return null;
+        const scroller = scrollStart.ref;
+        if (placed.kind === "periods") {
+            const { model, axis, metrics } = placed;
+            const columns = periodColumnsOf(model, axis, metrics, geometry.centerOf, geometry.view) ?? summaryColumnsOf(model, axis, metrics, geometry.view);
+            if (!columns) return null;
+            return <ItemRowsTable {...common} layout={{ ...placed.layout, cellWidth: columns.cellWidth, levels: [] }} geometry={geometry} scroller={scroller} width={width} top={chartHeight} columns={columns} />;
+        }
+        return placed.kind === "rows" ? (
+            <ItemRowsTable {...common} layout={placed.layout} geometry={geometry} scroller={scroller} width={width} top={chartHeight} />
+        ) : (
+            <ItemColumnsTable context={context} model={placed.model} layout={placed.layout} geometry={geometry} scroller={scroller} left={width - placed.layout.width} top={0} />
+        );
+    };
+
     const renderLegend = (layout: LegendLayout) => {
         const r = layout.markerRadius;
-        const anyPicked = selectedIds.length > 0 && !viewModel.hasHighlights;
         // ページ送りの矢印の色（Fluent 2 の枠なしのボタン。テーマの地から作る。ハイコントラストでは前景色と背景色だけ）
         const legendArrowColors = viewModel.highContrast
             ? controlColorsOf(viewModel.highContrast.foreground, viewModel.highContrast.background, true)
@@ -4250,12 +4468,8 @@ export const App: React.FC<AppProps> = (props) => {
                 <g role="listbox" aria-multiselectable={true} aria-label="凡例の項目">
                 {layout.items.map((item) => {
                     const entry = viewModel.legendEntries[item.index];
-                    // 比較レイヤーは、凡例で選んだレイヤー以外を薄くする（通常の選択では薄くしない）
-                    const dimmed = entry?.kind === "layer" ? layerFilterOn && !pickedLayers.includes(entry.index) : anyPicked && !isEntryPicked(entry);
-                    const selectEntry = (multi: boolean) => {
-                        if (entry?.kind === "layer") onSelectLayer?.(entry.index, multi);
-                        else if (entry?.selectionId) onSelect(entry.selectionId, multi);
-                    };
+                    const dimmed = isEntryDimmed(entry);
+                    const selectEntry = (multi: boolean) => selectLegendEntry(entry, multi);
                     return (
                         <g
                             key={`legend-${item.index}`}
@@ -4270,17 +4484,13 @@ export const App: React.FC<AppProps> = (props) => {
                                 ? {
                                       tabIndex: 0,
                                       onKeyDown: selectKeyDown(selectEntry, onClearSelection),
-                                      "aria-selected": entry.kind === "layer" ? !layerFilterOn || pickedLayers.includes(entry.index) : anyPicked && isEntryPicked(entry),
+                                      "aria-selected": isEntrySelected(entry),
                                   }
                                 : { "aria-disabled": true })}
                             role="option"
                             aria-label={item.name}
                         >
-                            {entry?.kind === "layer"
-                                ? renderLegendLayerGlyph(entry, item, dimmed, r)
-                                : entry?.kind === "line"
-                                  ? renderLegendLineGlyph(entry, item, dimmed)
-                                  : renderLegendBarGlyph(entry, item, dimmed, r)}
+                            {renderLegendGlyph(entry, item, dimmed, r)}
                             <text
                                 x={item.textX}
                                 y={legendBaselineOf(item.y, legendFontPx)}
@@ -4300,8 +4510,10 @@ export const App: React.FC<AppProps> = (props) => {
 
     const { width } = viewport;
     const height = bodyHeight;
-    const chartWidth = legend ? Math.max(10, width - legend.reserve.left - legend.reserve.right) : width;
-    const chartHeight = legend ? Math.max(10, height - legend.reserve.top - legend.reserve.bottom) : height;
+    const tableRight = table && (table.kind === "totals" || table.kind === "columns") ? table.layout.width + TABLE_GAP : 0;
+    const tableBelow = table?.kind === "rows" || table?.kind === "periods" ? table.layout.height : 0;
+    const chartWidth = Math.max(10, legend ? width - legend.reserve.left - legend.reserve.right : width - tableRight);
+    const chartHeight = Math.max(10, legend ? height - legend.reserve.top - legend.reserve.bottom : height - tableBelow);
 
     /**
      * 累計の切り替えボタンと区切りの選択（閲覧者が押せる所）。押した状態は visual.ts がレポートに保存する。
@@ -4356,9 +4568,25 @@ export const App: React.FC<AppProps> = (props) => {
         );
     };
 
+    /** グラフと凡例の表。グラフを先に組み、決まった棒の並びに表の値をそろえる */
+    const renderTableAndBody = (placed: NonNullable<typeof table>) => {
+        const body = renderBody(chartWidth, chartHeight);
+        return (
+            <>
+                <div className="unit-bar-chart-area" data-table={gridMaskId} style={{ position: "absolute", left: tableIndent, top: 0, width: chartWidth - tableIndent, height: chartHeight }}>
+                    {body}
+                </div>
+                {renderTable(placed, itemGeometry)}
+                <style ref={hoverStyleRef} />
+            </>
+        );
+    };
+
     /** 凡例とグラフ。凡例があれば、凡例を除いた領域にグラフを描く（中の絶対配置はこの領域が基準になる） */
     const renderLegendAndBody = () =>
-        legend ? (
+        table ? (
+            renderTableAndBody(table)
+        ) : legend ? (
             <>
                 <div
                     className="unit-bar-chart-area"
@@ -4378,15 +4606,24 @@ export const App: React.FC<AppProps> = (props) => {
             renderBody(width, height)
         );
 
+    /** 画像にするとき、画面の大きさから広げる分 */
+    const hiddenWithTable = (root: HTMLElement) => {
+        const hidden = hiddenIn(root);
+        if (table?.kind !== "columns") return hidden;
+        // 横棒の右の表は、画像では全部の列を固定の幅で並べる。増える分だけ画像を広げ、棒の幅は画面と同じにする（スクロールの箱が隠した分とは合わない）
+        const whole = itemColumnsLayoutOf(table.model, viewModel.categoryGroups.length, table.metrics, viewport.width, true);
+        return { ...hidden, width: whole ? Math.max(0, whole.width - table.layout.width) : hidden.width };
+    };
     // 「画像としてコピー」：スクロールするときは、スクロールしない大きさで同じグラフを見えない所に描き直し、隠れた所まで撮る（shared/wholeImage）。
     // 描き直したほうは画面と同じ値・選択で描き、visual.ts へ値の軸の長さを知らせない。大きすぎるとき・スクロールしないときは見えている範囲
     const captureWhole = async (root: HTMLElement, background: string) =>
         (await wholeChartImage(
             root,
             background,
-            grownSize(viewport, hiddenOf(root.querySelector(SCROLLERS))),
-            (size) => <App {...props} viewport={size} onValueAxisLength={undefined} />,
-            (host) => host.querySelector(SCROLLERS)
+            grownSize(viewport, hiddenWithTable(root)),
+            (size) => <App {...props} viewport={size} onValueAxisLength={undefined} wholeTable={tableSort} />,
+            // まだ隠している箱があれば、その分だけ伸ばして描き直す
+            (host) => Array.from(host.querySelectorAll(SCROLLERS)).find((box) => Object.values(hiddenOf(box)).some((size) => size > 0)) ?? null
         )) ?? chartImage(root, background);
 
     return (
@@ -4433,7 +4670,7 @@ export const App: React.FC<AppProps> = (props) => {
                 <CopyImageButton
                     alt="グラフの画像"
                     // 描いたものが変わる値。凡例で絞った比較レイヤーは中身で比べる（同じなら作り直さない）
-                    stamp={[viewModel, viewport.width, viewport.height, selectedIds, legendPage, pickedLayers.join(",")]}
+                    stamp={[viewModel, viewport.width, viewport.height, selectedIds, legendPage, pickedLayers.join(","), tableSort]}
                     {...(viewModel.highContrast
                         ? { background: viewModel.highContrast.background, colors: { foreground: viewModel.highContrast.foreground, background: viewModel.highContrast.background } }
                         : {})}
